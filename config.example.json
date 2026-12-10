@@ -1,0 +1,9 @@
+{
+  "vmrun_path": "C:\\Program Files (x86)\\VMware\\VMware Workstation\\vmrun.exe",
+  "vmx_path": "D:\\VMs\\RemoteOpsVM\\RemoteOpsVM.vmx",
+  "vm_ip": "192.0.2.10",
+  "worker_port": 18765,
+  "worker_token": "CHANGE_ME_LOCAL_TOKEN",
+  "xshell_log_dir": "C:\\xshell_logs",
+  "request_timeout_sec": 30
+}
