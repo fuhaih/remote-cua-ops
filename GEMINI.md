@@ -12,6 +12,7 @@
 
 ## 2. 目录与核心文件地图
 
+* `.agents/skills/remote-ops/`：**远程运维低 Token 标准 Skill（唯一真源）**，包含主指令 `SKILL.md` 及 `references/subagent-prompt.md`（子代理隔离密集截屏）、`references/one-way-clipboard-sop.md`（单向剪贴板现场 SOP）；本机可通过 Junction 挂载至 `~/.gemini/config/skills/remote-ops`（或 `~/.agents/skills/remote-ops`、`~/.claude/skills/remote-ops`）实现跨工作区全局生效与其他 Agent 共用。
 * `config.json`：全局运行时配置（`vmrun_path`、`vmx_path`、`vm_ip`、`worker_port`、`worker_token`、`xshell_log_dir`、`request_timeout_sec`）。可通过环境变量 `REMOTE_CUA_CONFIG` 覆盖路径。
 * `sites/`：**多现场远程运维档案库**（按客户/现场记录不同远程工具链路、登录入口、跳板机、业务服务器、数据库与实操 SOP）：
   * `sites/README.md`：全部现场总览索引表、维护规范与宿主机 ↔ 无头 VM 文件中转技巧。
