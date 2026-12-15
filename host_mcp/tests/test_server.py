@@ -29,6 +29,9 @@ class FakeVM:
     def get_ip(self, wait: bool = False) -> str | None:
         return self._ip
 
+    def start_nogui(self) -> dict[str, Any]:
+        return {"ok": True, "ip": self._ip}
+
 
 @pytest.fixture(autouse=True)
 def reset_config(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -103,6 +106,64 @@ def test_vm_status_when_vm_stopped(monkeypatch: pytest.MonkeyPatch) -> None:
     assert res["vm_ip"] is None
     assert res["ip_source"] is None
     assert res["worker_health"] is None
+
+
+def test_vm_status_falls_back_when_vmrun_returns_unreachable_vpn_ip(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(server, "VM", FakeVM(running=True, ip="17.254.254.117"))
+    probed_ips: list[str] = []
+
+    def fake_request(method: str, path: str, **kwargs: Any) -> dict[str, Any]:
+        assert method == "GET" and path == "/health"
+        current_ip = server.CONFIG["vm_ip"]
+        probed_ips.append(current_ip)
+        if current_ip == "17.254.254.117":
+            raise httpx.ConnectError("VPN tunnel IP unreachable")
+        return {"status": "ok", "hostname": "OPS-VM"}
+
+    monkeypatch.setattr(server, "_request", fake_request)
+
+    res = server.vm_status()
+    assert probed_ips == ["17.254.254.117", "192.0.2.10"]
+    assert res["vm_running"] is True
+    assert res["vm_ip"] == "192.0.2.10"
+    assert res["ip_source"] == "config_fallback"
+    assert res["vmrun_ip"] == "17.254.254.117"
+    assert res["worker_health"] == {"status": "ok", "hostname": "OPS-VM"}
+    assert res["worker_error"] is None
+    assert server.CONFIG["vm_ip"] == "192.0.2.10"
+
+
+def test_vm_status_keeps_config_ip_when_both_vmrun_and_config_fail(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(server, "VM", FakeVM(running=True, ip="17.254.254.117"))
+    probed_ips: list[str] = []
+
+    def fake_request(method: str, path: str, **kwargs: Any) -> dict[str, Any]:
+        probed_ips.append(server.CONFIG["vm_ip"])
+        raise httpx.ConnectError(f"failed on {server.CONFIG['vm_ip']}")
+
+    monkeypatch.setattr(server, "_request", fake_request)
+
+    res = server.vm_status()
+    assert probed_ips == ["17.254.254.117", "192.0.2.10"]
+    assert res["vm_ip"] == "192.0.2.10"
+    assert res["ip_source"] == "config_fallback"
+    assert res["vmrun_ip"] == "17.254.254.117"
+    assert res["worker_health"] is None
+    assert "192.0.2.10" in res["worker_error"]
+    assert server.CONFIG["vm_ip"] == "192.0.2.10"
+
+
+def test_vm_start_nogui_does_not_overwrite_config_ip_with_unreachable_vpn_ip(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(server, "VM", FakeVM(running=True, ip="17.254.254.117"))
+
+    def fake_request(method: str, path: str, **kwargs: Any) -> dict[str, Any]:
+        raise httpx.ConnectError("VPN tunnel IP unreachable")
+
+    monkeypatch.setattr(server, "_request", fake_request)
+
+    res = server.vm_start_nogui()
+    assert res["ok"] is True
+    assert server.CONFIG["vm_ip"] == "192.0.2.10"
 
 
 # ---------------------------------------------------------------------------

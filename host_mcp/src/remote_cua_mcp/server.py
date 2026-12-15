@@ -20,6 +20,7 @@ DEFAULT_CONFIG_PATH = Path(__file__).resolve().parents[3] / "config.json"
 
 FILE_TRANSFER_CHUNK_SIZE = 1024 * 1024  # 1 MiB
 FILE_TRANSFER_TIMEOUT = httpx.Timeout(connect=15.0, read=600.0, write=600.0, pool=15.0)
+HEALTH_PROBE_TIMEOUT = httpx.Timeout(connect=3.0, read=5.0, write=5.0, pool=5.0)
 
 SUPPORTED_BATCH_ACTIONS = {
     "click",
@@ -140,6 +141,21 @@ def _screenshot_to_content(data: dict[str, Any], extra_meta: dict[str, Any] | No
 # ---------------------------------------------------------------------------
 
 
+def _probe_worker_health(ip: str) -> tuple[dict[str, Any] | None, str | None]:
+    """Probe /health on a candidate VM IP without permanently mutating CONFIG['vm_ip']."""
+    prev_ip = CONFIG.get("vm_ip")
+    CONFIG["vm_ip"] = ip
+    try:
+        return _request("GET", "/health", timeout=HEALTH_PROBE_TIMEOUT), None
+    except Exception as exc:
+        return None, str(exc)
+    finally:
+        if prev_ip is None:
+            CONFIG.pop("vm_ip", None)
+        else:
+            CONFIG["vm_ip"] = prev_ip
+
+
 @mcp.tool()
 def vm_status() -> dict[str, Any]:
     """Check whether the background Windows Server VM is running, its IP, and Worker daemon health."""
@@ -147,41 +163,65 @@ def vm_status() -> dict[str, Any]:
     running = vm.is_running()
     ip: str | None = None
     ip_source: str | None = None
-
-    if running:
-        vmrun_ip = vm.get_ip()
-        if vmrun_ip:
-            ip = vmrun_ip
-            ip_source = "vmrun"
-            if ip != CONFIG.get("vm_ip"):
-                CONFIG["vm_ip"] = ip
-        elif CONFIG.get("vm_ip"):
-            ip = str(CONFIG["vm_ip"])
-            ip_source = "config_fallback"
-
+    vmrun_ip: str | None = None
     worker_health: dict[str, Any] | None = None
     worker_error: str | None = None
-    if running and ip:
-        try:
-            worker_health = _request("GET", "/health")
-        except Exception as exc:
-            worker_error = str(exc)
 
-    return {
+    if running:
+        configured_ip = str(CONFIG["vm_ip"]) if CONFIG.get("vm_ip") else None
+        vmrun_ip = vm.get_ip()
+
+        if vmrun_ip and vmrun_ip != configured_ip:
+            health, err = _probe_worker_health(vmrun_ip)
+            if health is not None:
+                ip = vmrun_ip
+                ip_source = "vmrun"
+                CONFIG["vm_ip"] = vmrun_ip
+                worker_health = health
+            elif configured_ip:
+                # vmrun may report an unreachable VPN tunnel IP (e.g. EasyConnect);
+                # keep CONFIG["vm_ip"] on the configured NAT IP and probe it instead.
+                ip = configured_ip
+                ip_source = "config_fallback"
+                worker_health, worker_error = _probe_worker_health(configured_ip)
+            else:
+                ip = vmrun_ip
+                ip_source = "vmrun"
+                worker_error = err
+        elif vmrun_ip:
+            ip = vmrun_ip
+            ip_source = "vmrun"
+            worker_health, worker_error = _probe_worker_health(vmrun_ip)
+        elif configured_ip:
+            ip = configured_ip
+            ip_source = "config_fallback"
+            worker_health, worker_error = _probe_worker_health(configured_ip)
+
+    result: dict[str, Any] = {
         "vm_running": running,
         "vm_ip": ip,
         "ip_source": ip_source,
         "worker_health": worker_health,
         "worker_error": worker_error,
     }
+    if vmrun_ip and vmrun_ip != ip:
+        result["vmrun_ip"] = vmrun_ip
+    return result
 
 
 @mcp.tool()
 def vm_start_nogui() -> dict[str, Any]:
     """Start the VM silently in nogui background mode (never steals host focus/mouse/keyboard)."""
     res = _require_vm().start_nogui()
-    if res.get("ip"):
-        CONFIG["vm_ip"] = res["ip"]
+    vmrun_ip = res.get("ip")
+    if vmrun_ip:
+        configured_ip = str(CONFIG["vm_ip"]) if CONFIG.get("vm_ip") else None
+        if not configured_ip or vmrun_ip == configured_ip:
+            CONFIG["vm_ip"] = vmrun_ip
+        else:
+            health, _ = _probe_worker_health(vmrun_ip)
+            if health is not None:
+                CONFIG["vm_ip"] = vmrun_ip
     return res
 
 
