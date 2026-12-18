@@ -40,9 +40,14 @@ Avoid accumulating dozens of disposable screenshots in the main conversation:
 
 ## Step 2: Source-Side Visual-Token Discipline
 
-1. **Local-first preparation**:
+1. **Local-first preparation & script hygiene**:
    - Inspect source code, DTOs, routes, and DB schemas in local workspaces first.
-   - Draft multi-step checks/deployments/regressions as local `.ps1` / `.sh` scripts and validate syntax locally before uploading (for PowerShell: `[System.Management.Automation.Language.Parser]::ParseFile(...)`).
+   - Draft multi-step checks/deployments/regressions as local `.ps1` / `.sh` / `.sql` scripts and validate locally before uploading:
+     - PowerShell syntax: `[System.Management.Automation.Language.Parser]::ParseFile(...)`.
+     - Linux `.sh` / `.sql`: enforce **UTF-8 without BOM + LF (`\n`, `hasCR=False`)**, pack scripts and binaries into a single `.tar.gz`, and verify `sha256sum` end-to-end before execution.
+     - Remote `.NET` `appsettings*.json` parsing: field-edited configs frequently contain UTF-8 BOM, `//` or `/* */` comments, and trailing commas (`JSONC`). Never call bare `json.load()` — strip comments/trailing commas with `utf-8-sig`, and read DB credentials dynamically from remote config rather than hardcoding secrets in scripts.
+     - Backup & rollback staging: every remote mutation script must first back up affected DB rows (`\copy ... WITH CSV HEADER`) and binaries into `/root/backup_<site>_<YYYYMMDD>/` alongside one-click `rollback_*.sh` / `rollback_*.sql`.
+   - For domestic Linux + UXDB/Vastbase sites (Kylin V10 DevExpress/SkiaSharp font isolation, cross-VLAN SNAT device collection diagnostics, and TMon-free FDW `提取/补录` SQL templates), consult [linux-domestic-db-playbooks.md](./references/linux-domestic-db-playbooks.md).
 2. **Prefer text channels over GUI / vision**:
    - Bidirectional clipboard sites: use `vm_rdp_exec`, `vm_clipboard_get`, or `vm_read_xshell_log` to retrieve plain text directly.
    - API / DB verification: call test APIs or query test DBs via script instead of clicking through web UIs repetitively; reserve browser UI clicks for final smoke verification.
