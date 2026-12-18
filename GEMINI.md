@@ -6,7 +6,7 @@
 
 整体分为两层：
 1. **宿主机 MCP Server（`host_mcp/`）**：Python 3.11+ (`uv` + `mcp` + `httpx` + `pyserial`)，通过 `vmrun.exe` 管理 VM 生命周期，通过 HTTP 调用虚拟机内 Worker（支持批量 GUI 动作、RDP 哨兵回传、大文件流式传输与 SHA256 校验），并直接访问宿主机串口。
-2. **虚拟机 Worker Daemon（`vm_worker/`）**：零外部依赖的 PowerShell + 内嵌 C# (`NativeOps`) HTTP 服务，监听默认端口 `18765`，在交互式桌面会话中通过 `SendInput` / Win32 API 完成截屏（含坐标网格与局部裁剪）、窗口管理、批量动作与画面稳定检测、键鼠输入、剪贴板（文本与 FileDropList）、RDP 哨兵执行、文件流式收发、Shell 执行与日志读取。
+2. **虚拟机 Worker Daemon（`vm_worker/`）**：零外部依赖的 PowerShell + 内嵌 C# (`NativeOps` + `CdpOps`) HTTP 服务，监听默认端口 `18765`，在交互式桌面会话中通过 `SendInput` / Win32 API 及浏览器原生 **Chrome CDP (`127.0.0.1:9222`)** 完成截屏（含坐标网格与局部裁剪）、窗口管理、批量动作与画面稳定检测、零截图网页/WebSSH 控制与静默文件上传、键鼠输入、剪贴板（文本与 FileDropList）、RDP 哨兵执行、文件流式收发、Shell 执行与日志读取。
 
 ---
 
@@ -20,19 +20,20 @@
   * `sites/<site-slug>.md`：各现场具体运维档案（仅本地维护，默认由 `.gitignore` 排除，避免提交敏感信息）。
 * `host_mcp/pyproject.toml`：Python 包配置（含 `dev` 组 `pytest`），入口脚本 `remote-cua-mcp = remote_cua_mcp.server:main`。
 * `host_mcp/src/remote_cua_mcp/`：
-  * `server.py`：MCP Server 主入口，注册全部 **26 个 MCP 工具**并转发请求到 Worker（全部 `httpx.Client(..., trust_env=False)` 显式绕过宿主机代理）：
+  * `server.py`：MCP Server 主入口，注册全部 **31 个 MCP 工具**并转发请求到 Worker（全部 `httpx.Client(..., trust_env=False)` 显式绕过宿主机代理）：
     * 生命周期与人工接管：`vm_status`（挂 VPN 时 `vmrun` 无 IP 自动回退 `CONFIG["vm_ip"]` 并返回 `ip_source`）、`vm_start_nogui`、`vm_suspend`、`vm_snapshot`、`request_human_takeover`
     * 视觉与窗口：`vm_screenshot`（支持 `grid=True` 坐标网格与 `region=[x,y,w,h]` 局部 1:1 裁剪）、`vm_list_windows`、`vm_focus_window`
     * 键鼠与批量编排：`vm_click`、`vm_move`、`vm_drag`、`vm_scroll`、`vm_type_text`、`vm_paste_text`（支持 `ctrl+v` / `shift+insert` / `right_click` + 可选 `x, y`）、`vm_hotkey`、`vm_act_batch`（支持 `click/move/drag/scroll/focus_window/hotkey/type/paste/sleep/wait_settle` + 结尾自动截屏）
     * 剪贴板：`vm_clipboard_get`、`vm_clipboard_set`、`vm_clipboard_set_files`（STA 线程写入 `FileDropList`）
     * 命令、文件与日志：`vm_exec_shell`、`vm_rdp_exec`（自动包裹哨兵 + 右键粘贴执行 + 剪贴板轮询回传 + 单向剪贴板超时兜底截图）、`vm_upload_file`、`vm_download_file`（流式传输 + SHA256 一致性校验）、`vm_read_xshell_log`
+    * 浏览器与 WebSSH 零截图控制（Chrome CDP）：`vm_cdp_launch`（默认隔离目录 `C:\cua_chrome_profile` 兼容 Chrome 136+，自动忽略自签名证书错误并放行弹窗，不干扰既有普通浏览器窗口）、`vm_cdp_tabs`（`list/new/activate/navigate/close`）、`vm_cdp_inspect`（提取可交互 DOM 元素、隐藏 `<input type="file">`、可见文本及 `xterm.js` WebSSH 终端缓冲区）、`vm_cdp_act`（批量支持 Vue/ElementUI 兼容 `fill`、`click`、`select`、WebSSH/Canvas 原生按键 `type`/`key`、`wait`、`eval`）、`vm_cdp_set_files`（`DOM.setFileInputFiles` 免系统文件对话框静默注入上传文件）
     * 宿主机本地串口：`serial_list_ports`、`serial_send_command`
   * `vm_manager.py`：封装 `vmrun.exe`（`is_running`、`start_nogui`、`open_gui`、`suspend`、`snapshot`、`get_ip`）。
-  * `safety.py`：高危命令拦截（`check_command_safety`），保护 `vm_paste_text`、`vm_act_batch`（遍历所有 `type`/`paste` 步骤，任一步命中即整批拦截）、`vm_exec_shell`、`vm_rdp_exec`、`serial_send_command`。对 `Remove-Item -Recurse/-Force` 实行细粒度路径校验：仅当所有显式删除目标均落在 VM 暂存白名单前缀（`C:\cua_tmp\`、`C:\deploy_<id>`）且无 `..` / 变量展开 / 根通配时放行，其余全部高危规则维持严格拦截。
+  * `safety.py`：高危命令拦截（`check_command_safety`），保护 `vm_paste_text`、`vm_act_batch`（遍历所有 `type`/`paste` 步骤，任一步命中即整批拦截）、`vm_cdp_act`（遍历所有 `fill`/`type`/`eval` 步骤，任一步命中即整批拦截）、`vm_exec_shell`、`vm_rdp_exec`、`serial_send_command`。对 `Remove-Item -Recurse/-Force` 实行细粒度路径校验：仅当所有显式删除目标均落在 VM 暂存白名单前缀（`C:\cua_tmp\`、`C:\deploy_<id>`）且无 `..` / 变量展开 / 根通配时放行，其余全部高危规则维持严格拦截。
   * `serial_tools.py`：宿主机本地串口枚举（`list_serial_ports`）与命令收发（`send_serial_command`）。
 * `host_mcp/tests/`：`pytest` 单元测试（`test_safety.py`、`test_server.py`）。
 * `vm_worker/`（部署到虚拟机 `C:\cua_worker\`）：
-  * `worker.ps1`：HTTP 控制服务与内嵌 C# `NativeOps`，处理 `/health`、`/screenshot`（支持 `grid` / `region`）、`/windows`、`/windows/focus`、`/mouse/*`、`/keyboard/*`、`/actions/batch`、`/clipboard`、`/clipboard/files`、`/rdp/exec`、`/file/upload`、`/file/download`、`/shell/exec`、`/log/tail`。
+  * `worker.ps1`：HTTP 控制服务与内嵌 C# `NativeOps` / `CdpOps`，处理 `/health`、`/screenshot`（支持 `grid` / `region`）、`/windows`、`/windows/focus`、`/mouse/*`、`/keyboard/*`、`/actions/batch`、`/clipboard`、`/clipboard/files`、`/rdp/exec`、`/file/upload`、`/file/download`、`/shell/exec`、`/log/tail`、`/cdp/launch`、`/cdp/tabs`、`/cdp/inspect`、`/cdp/act`、`/cdp/files`。
   * `setup_guest.ps1`：虚拟机初始化脚本（配置 `AutoAdminLogon`、禁用休眠/锁屏、放行防火墙端口、注册交互式自启计划任务）。
   * `register_autostart.ps1`：单独注册 `RemoteCUA-Worker` 计划任务并创建 `C:\xshell_logs`。
   * `start_worker.bat`：手动启动 Worker 脚本。

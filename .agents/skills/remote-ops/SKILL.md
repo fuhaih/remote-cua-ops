@@ -43,10 +43,11 @@ Avoid accumulating dozens of disposable screenshots in the main conversation:
 1. **Local-first preparation**:
    - Inspect source code, DTOs, routes, and DB schemas in local workspaces first.
    - Draft multi-step checks/deployments/regressions as local `.ps1` / `.sh` scripts and validate syntax locally before uploading (for PowerShell: `[System.Management.Automation.Language.Parser]::ParseFile(...)`).
-2. **Prefer text channels over GUI / vision**:
-   - Bidirectional clipboard sites: use `vm_rdp_exec`, `vm_clipboard_get`, or `vm_read_xshell_log` to retrieve plain text directly.
-   - API / DB verification: call test APIs or query test DBs via script instead of clicking through web UIs repetitively; reserve browser UI clicks for final smoke verification.
-   - One-way clipboard sites: follow [one-way-clipboard-sop.md](./references/one-way-clipboard-sop.md) (file transfer + full `report.txt` on remote disk + `Clear-Host` + `<=25`-line fixed-width console summary).
+2. **Prefer text channels & Chrome CDP over GUI / vision**:
+   - **Web VPN / Web bastion / H5 WebSSH / H5 SFTP**: use `vm_cdp_launch`, `vm_cdp_tabs`, `vm_cdp_inspect`, `vm_cdp_act`, and `vm_cdp_set_files` for zero-screenshot login, Vue/ElementUI dropdown & form automation, silent `<input type="file">` upload injection (bypassing OS file dialogs), and `xterm.js` WebSSH terminal execution/output reading. Note: CDP cannot see inside WebRDP/H5-RDP `<canvas>` remote desktops once connected.
+   - **Bidirectional clipboard sites**: use `vm_rdp_exec`, `vm_clipboard_get`, or `vm_read_xshell_log` to retrieve plain text directly.
+   - **API / DB verification**: call test APIs or query test DBs via script instead of clicking through web UIs repetitively; reserve browser UI clicks for final smoke verification.
+   - **One-way clipboard sites**: follow [one-way-clipboard-sop.md](./references/one-way-clipboard-sop.md) (file transfer + full `report.txt` on remote disk + `Clear-Host` + `<=25`-line fixed-width console summary).
 3. **Minimize screenshot count and size**:
    - Combine deterministic GUI sequences into a single `vm_act_batch` call; set `screenshot_after: false` for intermediate batches that do not need visual branching.
    - Do **not** blindly chain uncertain GUI steps (first-time installers, unknown dialogs, UAC prompts) — pause to inspect at decision points.

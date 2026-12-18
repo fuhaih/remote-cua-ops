@@ -35,6 +35,31 @@ SUPPORTED_BATCH_ACTIONS = {
     "wait_settle",
 }
 
+SUPPORTED_CDP_TAB_ACTIONS = {
+    "list",
+    "new",
+    "activate",
+    "navigate",
+    "close",
+}
+
+SUPPORTED_CDP_ACTIONS = {
+    "fill",
+    "click",
+    "select",
+    "type",
+    "key",
+    "wait",
+    "eval",
+}
+
+
+def _validate_cdp_port(cdp_port: int) -> int:
+    port = int(cdp_port)
+    if port < 1 or port > 65535:
+        raise ValueError(f"cdp_port must be between 1 and 65535, got {cdp_port}")
+    return port
+
 
 def _load_config() -> dict[str, Any]:
     cfg_path = Path(os.environ.get("REMOTE_CUA_CONFIG", str(DEFAULT_CONFIG_PATH)))
@@ -597,7 +622,220 @@ def vm_read_xshell_log(path: str = "", lines: int = 100) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# 5. Host Local Serial Port Tools (Direct COM Access Without VM Overhead)
+# 5. Chrome DevTools Protocol (CDP) Zero-Screenshot Browser & WebSSH Tools
+# ---------------------------------------------------------------------------
+
+
+@mcp.tool()
+def vm_cdp_launch(
+    url: str = "",
+    cdp_port: int = 9222,
+    new_tab: bool = False,
+    user_data_dir: str = r"C:\cua_chrome_profile",
+    browser_path: str = "",
+    wait_ms: int = 2500,
+) -> dict[str, Any]:
+    """Launch or attach to a CDP-enabled Chrome/Edge browser inside the VM (127.0.0.1:<cdp_port>).
+
+    Uses an isolated profile directory (C:\\cua_chrome_profile by default) required by Chrome 136+,
+    ignores self-signed HTTPS certificate errors, disables popup blocking, and leaves other Chrome windows intact.
+    """
+    port = _validate_cdp_port(cdp_port)
+    req_timeout = max(float(CONFIG.get("request_timeout_sec", 30)), max(0, int(wait_ms)) / 1000.0 + 25.0)
+    return _request(
+        "POST",
+        "/cdp/launch",
+        json_body={
+            "cdp_port": port,
+            "url": url,
+            "new_tab": bool(new_tab),
+            "user_data_dir": user_data_dir,
+            "browser_path": browser_path,
+            "wait_ms": max(0, min(int(wait_ms), 20000)),
+        },
+        timeout=req_timeout,
+    )
+
+
+@mcp.tool()
+def vm_cdp_tabs(
+    action: str = "list",
+    target_id: str = "",
+    url_contains: str = "",
+    title_contains: str = "",
+    url: str = "",
+    wait_ms: int = 2000,
+    cdp_port: int = 9222,
+) -> dict[str, Any]:
+    """Manage browser tabs via CDP without screenshots. action: list | new | activate | navigate | close."""
+    port = _validate_cdp_port(cdp_port)
+    act = str(action).strip().lower()
+    if act not in SUPPORTED_CDP_TAB_ACTIONS:
+        raise ValueError(f"Unsupported CDP tab action: {action!r}. Expected one of {sorted(SUPPORTED_CDP_TAB_ACTIONS)}")
+    if act == "navigate" and not str(url).strip():
+        raise ValueError("url is required when action='navigate'")
+    req_timeout = max(float(CONFIG.get("request_timeout_sec", 30)), max(0, int(wait_ms)) / 1000.0 + 15.0)
+    return _request(
+        "POST",
+        "/cdp/tabs",
+        json_body={
+            "cdp_port": port,
+            "action": act,
+            "target_id": target_id,
+            "url_contains": url_contains,
+            "title_contains": title_contains,
+            "url": url,
+            "wait_ms": max(0, min(int(wait_ms), 20000)),
+        },
+        timeout=req_timeout,
+    )
+
+
+@mcp.tool()
+def vm_cdp_inspect(
+    target_id: str = "",
+    url_contains: str = "",
+    title_contains: str = "",
+    selector: str = "",
+    include_elements: bool = True,
+    include_text: bool = True,
+    max_elements: int = 80,
+    max_text_len: int = 4000,
+    cdp_port: int = 9222,
+) -> dict[str, Any]:
+    """Inspect a browser tab's interactive DOM controls, visible text, and xterm.js/WebSSH terminal buffer via CDP (zero screenshots).
+
+    Always surfaces hidden <input type='file'> elements so uploads can be injected directly via vm_cdp_set_files.
+    """
+    port = _validate_cdp_port(cdp_port)
+    return _request(
+        "POST",
+        "/cdp/inspect",
+        json_body={
+            "cdp_port": port,
+            "target_id": target_id,
+            "url_contains": url_contains,
+            "title_contains": title_contains,
+            "selector": selector,
+            "include_elements": bool(include_elements),
+            "include_text": bool(include_text),
+            "max_elements": max(1, min(int(max_elements), 300)),
+            "max_text_len": max(100, min(int(max_text_len), 50000)),
+        },
+    )
+
+
+@mcp.tool()
+def vm_cdp_act(
+    actions: list[dict[str, Any]],
+    target_id: str = "",
+    url_contains: str = "",
+    title_contains: str = "",
+    inspect_after: bool = False,
+    max_elements: int = 80,
+    max_text_len: int = 4000,
+    cdp_port: int = 9222,
+    confirm_dangerous: bool = False,
+) -> dict[str, Any]:
+    """Execute zero-screenshot browser & WebSSH actions via CDP in one round-trip.
+
+    Supported action types:
+    - fill: {type: 'fill', selector?|placeholder?|name?, text: str, press_enter?: bool} (Vue/ElementUI v-model compatible)
+    - click: {type: 'click', selector?, text?, text_contains?, tag?, index?: int, native_mouse?: bool}
+    - select: {type: 'select', selector: str, value?|text?|text_contains?}
+    - type: {type: 'type', text: str, selector?, click_focus?: bool, press_enter?: bool, delay_ms?: int} (ideal for WebSSH/Canvas)
+    - key: {type: 'key', key: 'Enter'|'Tab'|'Escape'|'Ctrl+C'|'Ctrl+D'|'Ctrl+L'|...}
+    - wait: {type: 'wait', ms?: int} or {type: 'wait', selector?|text_contains?, timeout_ms?: int, required?: bool}
+    - eval: {type: 'eval', expression: str, await_promise?: bool}
+    All 'fill', 'type', and 'eval' payloads are checked by safety.py; any dangerous command blocks the whole batch.
+    """
+    port = _validate_cdp_port(cdp_port)
+    if not actions:
+        raise ValueError("actions must be a non-empty list")
+
+    estimated_ms = 0
+    for idx, action in enumerate(actions):
+        if not isinstance(action, dict):
+            raise ValueError(f"CDP action at index {idx} must be an object/dict")
+        act_type = str(action.get("type", "")).strip().lower()
+        if act_type not in SUPPORTED_CDP_ACTIONS:
+            raise ValueError(f"Unsupported CDP action type at index {idx}: {act_type!r}")
+
+        if act_type in ("fill", "type"):
+            text = str(action.get("text", ""))
+            is_safe, reason = check_command_safety(text)
+            if not is_safe and not confirm_dangerous:
+                return _blocked_response(reason, text, step_index=idx, action_type=act_type)
+        elif act_type == "eval":
+            expr = str(action.get("expression", ""))
+            is_safe, reason = check_command_safety(expr)
+            if not is_safe and not confirm_dangerous:
+                return _blocked_response(reason, expr, step_index=idx, action_type=act_type)
+
+        if act_type == "wait":
+            if action.get("selector") or action.get("text_contains"):
+                estimated_ms += max(200, min(int(action.get("timeout_ms", 5000)), 30000))
+            else:
+                estimated_ms += max(0, min(int(action.get("ms", 500)), 30000))
+        elif act_type == "type":
+            chars = len(str(action.get("text", "")))
+            delay = max(0, min(int(action.get("delay_ms", 6)), 200))
+            estimated_ms += chars * (delay + 12) + 500
+        elif act_type == "eval":
+            estimated_ms += 5000
+        else:
+            estimated_ms += 600
+
+    req_timeout = max(float(CONFIG.get("request_timeout_sec", 30)), estimated_ms / 1000.0 + 20.0)
+    return _request(
+        "POST",
+        "/cdp/act",
+        json_body={
+            "cdp_port": port,
+            "target_id": target_id,
+            "url_contains": url_contains,
+            "title_contains": title_contains,
+            "actions": actions,
+            "inspect_after": bool(inspect_after),
+            "max_elements": max(1, min(int(max_elements), 300)),
+            "max_text_len": max(100, min(int(max_text_len), 50000)),
+        },
+        timeout=req_timeout,
+    )
+
+
+@mcp.tool()
+def vm_cdp_set_files(
+    paths: list[str],
+    selector: str = "",
+    index: int = 0,
+    target_id: str = "",
+    url_contains: str = "",
+    title_contains: str = "",
+    cdp_port: int = 9222,
+) -> dict[str, Any]:
+    """Silently inject one or more VM file paths into a browser <input type='file'> via CDP DOM.setFileInputFiles (no OS file dialog, zero screenshots)."""
+    port = _validate_cdp_port(cdp_port)
+    cleaned = [str(p).strip() for p in paths if str(p).strip()]
+    if not cleaned:
+        raise ValueError("paths must be a non-empty list of VM file paths")
+    return _request(
+        "POST",
+        "/cdp/files",
+        json_body={
+            "cdp_port": port,
+            "target_id": target_id,
+            "url_contains": url_contains,
+            "title_contains": title_contains,
+            "selector": selector,
+            "index": max(0, int(index)),
+            "paths": cleaned,
+        },
+    )
+
+
+# ---------------------------------------------------------------------------
+# 6. Host Local Serial Port Tools (Direct COM Access Without VM Overhead)
 # ---------------------------------------------------------------------------
 
 
