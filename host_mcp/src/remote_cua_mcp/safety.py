@@ -2,9 +2,34 @@
 
 from __future__ import annotations
 
+import ntpath
 import re
 
 REMOVE_ITEM_REASON = "Forced/recursive PowerShell deletion"
+SENSITIVE_PATH_REASON = "Protected VM credential or infrastructure path"
+
+# Protected VM directories/files that must not be overwritten or exfiltrated via file tools.
+_PROTECTED_VM_PREFIXES: tuple[tuple[str, str], ...] = (
+    (r"c:\cua_worker", "VM Worker daemon directory (stage updates in C:\\cua_tmp first)"),
+    (r"c:\cua_chrome_profile", "CDP browser profile & session cookies"),
+    (r"c:\windows\system32\config", "Windows SAM/SYSTEM registry hives"),
+    (r"c:\windows\ntds", "Active Directory NTDS database"),
+    (r"c:\windows\repair", "Windows registry backup hives"),
+)
+
+_PROTECTED_VM_SUBSTRINGS: tuple[tuple[str, str], ...] = (
+    (r"\appdata\local\google\chrome\user data", "Chrome user profile data"),
+    (r"\appdata\local\microsoft\edge\user data", "Edge user profile data"),
+    (r"\appdata\roaming\mozilla\firefox\profiles", "Firefox user profile data"),
+    ("\\.ssh\\", "SSH private key directory"),
+)
+
+_PROTECTED_VM_FILENAMES: set[str] = {
+    "id_rsa",
+    "id_ed25519",
+    "id_ecdsa",
+    "id_dsa",
+}
 
 # Explicitly allowed VM local staging prefixes for Remove-Item -Recurse / -Force.
 # Must match either:
@@ -224,5 +249,43 @@ def check_command_safety(command: str) -> tuple[bool, str | None]:
         for seg in segments:
             if not _check_remove_item_segment(seg):
                 return False, REMOVE_ITEM_REASON
+
+    return True, None
+
+
+def check_vm_file_path(vm_path: str) -> tuple[bool, str | None]:
+    """Validate that a VM file path does not target protected VM infrastructure or credentials."""
+    raw = (vm_path or "").strip()
+    if not raw:
+        return False, f"{SENSITIVE_PATH_REASON}: empty path"
+    if "\x00" in raw:
+        return False, f"{SENSITIVE_PATH_REASON}: NUL byte in path"
+
+    norm = ntpath.normpath(raw.replace("/", "\\")).lower()
+    if norm.startswith("\\\\") and not norm.startswith("\\\\?\\"):
+        return False, f"{SENSITIVE_PATH_REASON}: remote UNC network path is not allowed"
+    if norm.startswith("\\\\?\\"):
+        norm = norm[4:]
+
+    # Block unresolved parent traversal
+    parts = [p for p in norm.split("\\") if p]
+    if ".." in parts:
+        return False, f"{SENSITIVE_PATH_REASON}: path traversal"
+
+    for prefix, desc in _PROTECTED_VM_PREFIXES:
+        if norm == prefix or norm.startswith(prefix + "\\"):
+            return False, f"{SENSITIVE_PATH_REASON} ({desc})"
+
+    padded = norm if norm.endswith("\\") else norm + "\\"
+    for marker, desc in _PROTECTED_VM_SUBSTRINGS:
+        if marker.endswith("\\"):
+            if marker in padded:
+                return False, f"{SENSITIVE_PATH_REASON} ({desc})"
+        elif marker + "\\" in padded or norm.endswith(marker):
+            return False, f"{SENSITIVE_PATH_REASON} ({desc})"
+
+    leaf = ntpath.basename(norm)
+    if leaf in _PROTECTED_VM_FILENAMES:
+        return False, f"{SENSITIVE_PATH_REASON} (SSH private key: {leaf})"
 
     return True, None

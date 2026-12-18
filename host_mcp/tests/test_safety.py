@@ -4,7 +4,12 @@ from __future__ import annotations
 
 import pytest
 
-from remote_cua_mcp.safety import REMOVE_ITEM_REASON, check_command_safety
+from remote_cua_mcp.safety import (
+    REMOVE_ITEM_REASON,
+    SENSITIVE_PATH_REASON,
+    check_command_safety,
+    check_vm_file_path,
+)
 
 
 @pytest.mark.parametrize(
@@ -84,3 +89,43 @@ def test_other_high_risk_rules_unchanged(cmd: str, expected_fragment: str) -> No
     assert is_safe is False
     assert reason is not None
     assert expected_fragment.lower() in reason.lower()
+
+
+@pytest.mark.parametrize(
+    "vm_path",
+    [
+        r"C:\cua_tmp\deploy_pkg.tar.gz",
+        r"C:\cua_tmp\downloads\report.txt",
+        r"C:\deploy_23033\app.zip",
+        r"C:\Users\HermanServer25\Desktop\diag.ps1",
+        r"C:\xshell_logs\session_01.log",
+    ],
+)
+def test_safe_vm_file_paths_allowed(vm_path: str) -> None:
+    ok, reason = check_vm_file_path(vm_path)
+    assert ok is True, f"Expected allowed VM path, got blocked ({reason}): {vm_path}"
+    assert reason is None
+
+
+@pytest.mark.parametrize(
+    "vm_path",
+    [
+        "",
+        "   ",
+        r"C:\cua_worker\worker.ps1",
+        r"c:/cua_worker/worker.ps1.bak",
+        r"C:\cua_tmp\..\cua_worker\worker.ps1",
+        r"C:\cua_chrome_profile\Default\Network\Cookies",
+        r"C:\Windows\System32\config\SAM",
+        r"C:\Users\Admin\AppData\Local\Google\Chrome\User Data\Local State",
+        r"C:\Users\Admin\AppData\Local\Microsoft\Edge\User Data\Default\Login Data",
+        r"C:\Users\Admin\.ssh\config",
+        r"C:\cua_tmp\keys\id_rsa",
+        r"\\10.0.0.99\share\payload.bin",
+    ],
+)
+def test_sensitive_vm_file_paths_blocked(vm_path: str) -> None:
+    ok, reason = check_vm_file_path(vm_path)
+    assert ok is False, f"Expected sensitive VM path to be blocked: {vm_path}"
+    assert reason is not None
+    assert SENSITIVE_PATH_REASON.lower() in reason.lower()

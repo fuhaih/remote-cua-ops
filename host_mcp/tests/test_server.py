@@ -635,3 +635,255 @@ def test_vm_cdp_set_files_validation_and_forwarding(monkeypatch: pytest.MonkeyPa
 
     with pytest.raises(ValueError, match="non-empty"):
         server.vm_cdp_set_files(paths=["   "])
+
+
+# ---------------------------------------------------------------------------
+# v0.3: Host Offline OCR, Segmented Batch (wait_text / click_text / fill_file_dialog),
+# CDP Enhancements, Keepalive, Session State & Worker Drift Detection
+# ---------------------------------------------------------------------------
+
+
+def test_v03_all_34_tools_registered() -> None:
+    tools = server.mcp._tool_manager.list_tools()
+    names = {t.name for t in tools}
+    assert len(names) == 34
+    for expected in ("vm_cdp_download", "vm_keepalive", "vm_session_state"):
+        assert expected in names
+
+
+def test_vm_status_detects_worker_script_drift(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(server, "VM", FakeVM(running=True, ip="192.0.2.10"))
+    monkeypatch.setattr(server, "_compute_local_worker_sha256", lambda: "aaaa1111")
+
+    monkeypatch.setattr(
+        server,
+        "_request",
+        lambda method, path, **kw: {"status": "ok", "script_sha256": "bbbb2222"},
+    )
+    drifted = server.vm_status()
+    assert drifted["local_worker_sha256"] == "aaaa1111"
+    assert drifted["worker_drift"] is True
+
+    monkeypatch.setattr(
+        server,
+        "_request",
+        lambda method, path, **kw: {"status": "ok", "script_sha256": "AAAA1111"},
+    )
+    synced = server.vm_status()
+    assert synced["worker_drift"] is False
+
+
+def test_vm_screenshot_ocr_without_image_eliminates_image_content(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        server,
+        "_request",
+        lambda method, path, **kw: {
+            "image_base64": "AAAA",
+            "mime_type": "image/jpeg",
+            "screen_width": 1600,
+            "screen_height": 900,
+            "image_width": 800,
+            "image_height": 400,
+            "region": [100, 90, 800, 400],
+            "grayscale": True,
+        },
+    )
+    monkeypatch.setattr(
+        server,
+        "recognize_screenshot_data",
+        lambda shot: {
+            "ocr_available": True,
+            "ocr_text": "[CUA_DONE] deploy_ok=1",
+            "ocr_lines": [{"text": "[CUA_DONE] deploy_ok=1", "score": 0.99, "rect": [120, 140, 260, 22], "center": [250, 151]}],
+        },
+    )
+
+    res = server.vm_screenshot(
+        region=[100, 90, 800, 400],
+        ocr=True,
+        ocr_boxes=True,
+        include_image=False,
+        grayscale=True,
+    )
+    # Must return a pure dict (serialized to a single TextContent by MCP), NO ImageContent!
+    assert isinstance(res, dict)
+    assert res["ocr_text"] == "[CUA_DONE] deploy_ok=1"
+    assert res["ocr_lines"][0]["center"] == [250, 151]
+    assert res["grayscale"] is True
+
+
+def test_vm_screenshot_skip_if_unchanged(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured_params: dict[str, Any] = {}
+
+    def fake_req(method: str, path: str, **kw: Any) -> dict[str, Any]:
+        captured_params.update(kw.get("params") or {})
+        return {
+            "unchanged": True,
+            "diff_ratio": 0.0002,
+            "screen_width": 1600,
+            "screen_height": 900,
+            "image_width": 1280,
+            "image_height": 720,
+            "grid": False,
+        }
+
+    monkeypatch.setattr(server, "_request", fake_req)
+    res = server.vm_screenshot(skip_if_unchanged=True)
+    assert captured_params["skip_if_unchanged"] == "true"
+    assert isinstance(res, dict)
+    assert res["unchanged"] is True
+
+
+def test_vm_act_batch_segmented_wait_text_and_click_text(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[tuple[str, str, Any]] = []
+    shot_polls = 0
+
+    def fake_request(method: str, path: str, **kw: Any) -> dict[str, Any]:
+        nonlocal shot_polls
+        calls.append((method, path, kw.get("json_body") or kw.get("params")))
+        if path == "/actions/batch":
+            acts = kw["json_body"]["actions"]
+            return {"ok": True, "executed": len(acts), "results": [{"type": a["type"], "ok": True} for a in acts]}
+        if path == "/screenshot":
+            shot_polls += 1
+            if shot_polls == 1:
+                return {"image_base64": "FRAME1", "mime_type": "image/jpeg", "screen_width": 1600, "screen_height": 900, "image_width": 600, "image_height": 300}
+            if shot_polls == 2:
+                return {"unchanged": True, "screen_width": 1600, "screen_height": 900}
+            return {"image_base64": "FRAME3", "mime_type": "image/jpeg", "screen_width": 1600, "screen_height": 900, "image_width": 600, "image_height": 300}
+        if path == "/mouse/click":
+            return {"ok": True}
+        raise AssertionError(f"Unexpected worker call: {method} {path}")
+
+    def fake_ocr(shot: dict[str, Any]) -> dict[str, Any]:
+        if shot["image_base64"] == "FRAME1":
+            return {"ocr_available": True, "ocr_text": "Running migration...", "ocr_lines": []}
+        return {
+            "ocr_available": True,
+            "ocr_text": "[CUA_DONE]\n确认提交",
+            "ocr_lines": [
+                {"text": "[CUA_DONE]", "score": 0.99, "rect": [100, 120, 140, 20], "center": [170, 130]},
+                {"text": "确认提交", "score": 0.98, "rect": [500, 400, 100, 32], "center": [550, 416]},
+            ],
+        }
+
+    monkeypatch.setattr(server, "_request", fake_request)
+    monkeypatch.setattr(server, "recognize_screenshot_data", fake_ocr)
+
+    res = server.vm_act_batch(
+        actions=[
+            {"type": "paste", "text": "bash run.sh", "press_enter": True},
+            {"type": "wait_text", "contains": "[CUA_DONE]", "region": [0, 80, 600, 300], "timeout_ms": 5000, "interval_ms": 250},
+            {"type": "click_text", "text": "确认提交"},
+            {"type": "hotkey", "keys": ["enter"]},
+        ],
+        screenshot_after=True,
+        ocr=True,
+        include_image=False,
+    )
+
+    assert isinstance(res, dict)
+    assert res["ok"] is True
+    assert res["executed"] == 4
+    assert [r["index"] for r in res["results"]] == [0, 1, 2, 3]
+    assert res["results"][1]["matched"] is True
+    assert res["results"][1]["polls"] == 3  # Poll 2 was skipped via unchanged=True!
+    assert res["results"][2]["x"] == 550
+    assert res["results"][2]["y"] == 416
+    assert "[CUA_DONE]" in res["ocr_text"]
+
+
+def test_vm_act_batch_fill_file_dialog_and_sensitive_path_guard(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fail_request(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        raise AssertionError("Sensitive path in fill_file_dialog must be blocked before calling Worker")
+
+    monkeypatch.setattr(server, "_request", fail_request)
+
+    blocked = server.vm_act_batch(
+        actions=[{"type": "fill_file_dialog", "path": r"C:\cua_chrome_profile\Default\Cookies"}]
+    )
+    assert isinstance(blocked, dict)
+    assert blocked["blocked"] is True
+    assert blocked["step_index"] == 0
+    assert blocked["action_type"] == "fill_file_dialog"
+
+    captured: dict[str, Any] = {}
+
+    def ok_req(method: str, path: str, **kw: Any) -> dict[str, Any]:
+        captured["body"] = kw["json_body"]
+        return {"ok": True, "executed": 1, "results": [{"index": 0, "type": "fill_file_dialog", "ok": True, "closed": True}]}
+
+    monkeypatch.setattr(server, "_request", ok_req)
+    ok_res = server.vm_act_batch(
+        actions=[{"type": "fill_file_dialog", "path": r"C:\cua_tmp\pkg.tar.gz", "timeout_ms": 6000}],
+        screenshot_after=False,
+    )
+    assert ok_res["ok"] is True
+    assert captured["body"]["actions"][0]["path"] == r"C:\cua_tmp\pkg.tar.gz"
+
+
+def test_cdp_iframe_file_chooser_download_and_path_guards(monkeypatch: pytest.MonkeyPatch) -> None:
+    # 1. Sensitive path blocked across file tools
+    assert server.vm_cdp_set_files(paths=[r"C:\cua_worker\worker.ps1"])["blocked"] is True
+    assert server.vm_clipboard_set_files(paths=[r"C:\Windows\System32\config\SAM"])["blocked"] is True
+    assert server.vm_download_file(r"C:\cua_chrome_profile\Local State", "out.bin")["blocked"] is True
+    assert server.vm_cdp_download(action="configure", download_dir=r"C:\cua_worker\dl")["blocked"] is True
+
+    calls: list[tuple[str, dict[str, Any]]] = []
+
+    def fake_req(method: str, path: str, **kw: Any) -> dict[str, Any]:
+        calls.append((path, kw.get("json_body") or {}))
+        return {"ok": True}
+
+    monkeypatch.setattr(server, "_request", fake_req)
+
+    server.vm_cdp_tabs(action="list", include_iframes=True)
+    assert calls[-1] == ("/cdp/tabs", {
+        "cdp_port": 9222,
+        "action": "list",
+        "target_id": "",
+        "url_contains": "",
+        "title_contains": "",
+        "url": "",
+        "wait_ms": 2000,
+        "include_iframes": True,
+    })
+
+    server.vm_cdp_set_files(paths=[r"C:\cua_tmp\patch.tar.gz"], trigger_text="上传文件")
+    assert calls[-1][0] == "/cdp/files"
+    assert calls[-1][1]["trigger_text"] == "上传文件"
+
+    server.vm_cdp_download(action="wait", filename_contains="report", timeout_ms=15000)
+    assert calls[-1][0] == "/cdp/download"
+    assert calls[-1][1]["action"] == "wait"
+    assert calls[-1][1]["filename_contains"] == "report"
+
+    with pytest.raises(ValueError, match="Unsupported CDP download action"):
+        server.vm_cdp_download(action="purge")
+
+
+def test_vm_keepalive_and_session_state(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[tuple[str, str, Any]] = []
+
+    def fake_req(method: str, path: str, **kw: Any) -> dict[str, Any]:
+        calls.append((method, path, kw.get("json_body")))
+        return {"ok": True, "state": kw.get("json_body", {}).get("state", {})}
+
+    monkeypatch.setattr(server, "_request", fake_req)
+
+    ka = server.vm_keepalive(enabled=True, interval_sec=5, ttl_minutes=9999, x=400, y=300)
+    assert ka["ok"] is True
+    assert calls[-1] == ("POST", "/keepalive", {"enabled": True, "interval_sec": 15, "ttl_minutes": 720, "x": 400, "y": 300})
+
+    st_get = server.vm_session_state(action="get")
+    assert st_get["ok"] is True
+    assert calls[-1][:2] == ("GET", "/session/state")
+
+    st_merge = server.vm_session_state(action="merge", state={"site": "baoying", "terminal_region": [0, 95, 1600, 700]})
+    assert st_merge["ok"] is True
+    assert calls[-1] == ("POST", "/session/state", {"action": "merge", "state": {"site": "baoying", "terminal_region": [0, 95, 1600, 700]}})
+
+    with pytest.raises(ValueError, match="Unsupported session state action"):
+        server.vm_session_state(action="push")
+    with pytest.raises(ValueError, match="state must be a dict"):
+        server.vm_session_state(action="merge", state=None)

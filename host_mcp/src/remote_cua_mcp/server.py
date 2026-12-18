@@ -1,10 +1,11 @@
-"""Remote CUA MCP Server: background remote ops via VMware nogui VM + host serial tools."""
+"""Remote CUA MCP Server: background remote ops via VMware nogui VM + host OCR/CDP/serial tools."""
 
 from __future__ import annotations
 
 import hashlib
 import json
 import os
+import time
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -12,17 +13,19 @@ import httpx
 from mcp.server.mcpserver import MCPServer
 from mcp.types import ImageContent, TextContent
 
-from .safety import check_command_safety
+from .ocr_engine import locate_text_target, match_wait_condition, recognize_screenshot_data
+from .safety import check_command_safety, check_vm_file_path
 from .serial_tools import list_serial_ports, send_serial_command
 from .vm_manager import VMManager
 
 DEFAULT_CONFIG_PATH = Path(__file__).resolve().parents[3] / "config.json"
+LOCAL_WORKER_SCRIPT_PATH = Path(__file__).resolve().parents[3] / "vm_worker" / "worker.ps1"
 
 FILE_TRANSFER_CHUNK_SIZE = 1024 * 1024  # 1 MiB
 FILE_TRANSFER_TIMEOUT = httpx.Timeout(connect=15.0, read=600.0, write=600.0, pool=15.0)
 HEALTH_PROBE_TIMEOUT = httpx.Timeout(connect=3.0, read=5.0, write=5.0, pool=5.0)
 
-SUPPORTED_BATCH_ACTIONS = {
+WORKER_BATCH_ACTIONS = {
     "click",
     "move",
     "drag",
@@ -33,7 +36,15 @@ SUPPORTED_BATCH_ACTIONS = {
     "paste",
     "sleep",
     "wait_settle",
+    "fill_file_dialog",
 }
+
+HOST_VISION_BATCH_ACTIONS = {
+    "wait_text",
+    "click_text",
+}
+
+SUPPORTED_BATCH_ACTIONS = WORKER_BATCH_ACTIONS | HOST_VISION_BATCH_ACTIONS
 
 SUPPORTED_CDP_TAB_ACTIONS = {
     "list",
@@ -51,6 +62,19 @@ SUPPORTED_CDP_ACTIONS = {
     "key",
     "wait",
     "eval",
+}
+
+SUPPORTED_CDP_DOWNLOAD_ACTIONS = {
+    "configure",
+    "wait",
+    "latest",
+}
+
+SUPPORTED_SESSION_STATE_ACTIONS = {
+    "get",
+    "merge",
+    "set",
+    "clear",
 }
 
 
@@ -125,6 +149,17 @@ def _blocked_response(reason: str | None, command: str, **extra: Any) -> dict[st
     return payload
 
 
+def _blocked_path_response(reason: str | None, target_path: str, **extra: Any) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "blocked": True,
+        "reason": f"Protected VM path blocked: {reason}",
+        "path": target_path,
+        "instruction": "Use staging directories (e.g. C:\\cua_tmp\\) or ask the user for explicit approval with confirm_dangerous=True.",
+    }
+    payload.update(extra)
+    return payload
+
+
 def _normalize_region(region: list[int] | None) -> list[int] | None:
     if region is None:
         return None
@@ -136,7 +171,36 @@ def _normalize_region(region: list[int] | None) -> list[int] | None:
     return [x, y, w, h]
 
 
-def _screenshot_to_content(data: dict[str, Any], extra_meta: dict[str, Any] | None = None) -> list[ImageContent | TextContent]:
+def _compute_local_worker_sha256() -> str | None:
+    if not LOCAL_WORKER_SCRIPT_PATH.is_file():
+        return None
+    return hashlib.sha256(LOCAL_WORKER_SCRIPT_PATH.read_bytes()).hexdigest().lower()
+
+
+def _format_screenshot_output(
+    data: dict[str, Any],
+    *,
+    extra_meta: dict[str, Any] | None = None,
+    ocr: bool = False,
+    ocr_boxes: bool = False,
+    include_image: bool = True,
+) -> list[ImageContent | TextContent] | dict[str, Any]:
+    if data.get("unchanged") is True:
+        unchanged_meta: dict[str, Any] = {
+            "unchanged": True,
+            "diff_ratio": data.get("diff_ratio", 0.0),
+            "screen_width": data["screen_width"],
+            "screen_height": data["screen_height"],
+            "image_width": data.get("image_width"),
+            "image_height": data.get("image_height"),
+            "grid": bool(data.get("grid", False)),
+        }
+        if data.get("region") is not None:
+            unchanged_meta["region"] = list(data["region"])
+        if extra_meta:
+            unchanged_meta.update(extra_meta)
+        return unchanged_meta
+
     meta: dict[str, Any] = {
         "screen_width": data["screen_width"],
         "screen_height": data["screen_height"],
@@ -144,6 +208,8 @@ def _screenshot_to_content(data: dict[str, Any], extra_meta: dict[str, Any] | No
         "image_height": data["image_height"],
         "grid": bool(data.get("grid", False)),
     }
+    if data.get("grayscale"):
+        meta["grayscale"] = True
     if data.get("region") is not None:
         rx, ry, rw, rh = data["region"]
         meta["region"] = [rx, ry, rw, rh]
@@ -153,16 +219,33 @@ def _screenshot_to_content(data: dict[str, Any], extra_meta: dict[str, Any] | No
         )
     else:
         meta["note"] = "Use screen_width x screen_height coordinates when calling vm_click / vm_move / vm_drag."
+
+    if ocr and "image_base64" in data:
+        ocr_res = recognize_screenshot_data(data)
+        meta["ocr_text"] = ocr_res["ocr_text"]
+        if ocr_boxes:
+            meta["ocr_lines"] = ocr_res["ocr_lines"]
+
     if extra_meta:
         meta.update(extra_meta)
+
+    if not include_image or "image_base64" not in data:
+        return meta
+
     return [
         ImageContent(type="image", data=data["image_base64"], mimeType=data["mime_type"]),
         TextContent(type="text", text=json.dumps(meta, ensure_ascii=False)),
     ]
 
 
+def _screenshot_to_content(data: dict[str, Any], extra_meta: dict[str, Any] | None = None) -> list[ImageContent | TextContent]:
+    res = _format_screenshot_output(data, extra_meta=extra_meta, ocr=False, ocr_boxes=False, include_image=True)
+    assert isinstance(res, list)
+    return res
+
+
 # ---------------------------------------------------------------------------
-# 1. VM Lifecycle & Human-in-the-Loop Tools
+# 1. VM Lifecycle, Drift Check, Keepalive & Session State Tools
 # ---------------------------------------------------------------------------
 
 
@@ -183,7 +266,7 @@ def _probe_worker_health(ip: str) -> tuple[dict[str, Any] | None, str | None]:
 
 @mcp.tool()
 def vm_status() -> dict[str, Any]:
-    """Check whether the background Windows Server VM is running, its IP, and Worker daemon health."""
+    """Check whether the background Windows Server VM is running, its IP, Worker daemon health, and script drift."""
     vm = _require_vm()
     running = vm.is_running()
     ip: str | None = None
@@ -231,6 +314,13 @@ def vm_status() -> dict[str, Any]:
     }
     if vmrun_ip and vmrun_ip != ip:
         result["vmrun_ip"] = vmrun_ip
+
+    if isinstance(worker_health, dict) and "script_sha256" in worker_health:
+        local_sha = _compute_local_worker_sha256()
+        remote_sha = str(worker_health.get("script_sha256") or "").strip().lower()
+        if local_sha and remote_sha:
+            result["local_worker_sha256"] = local_sha
+            result["worker_drift"] = remote_sha != local_sha
     return result
 
 
@@ -253,6 +343,10 @@ def vm_start_nogui() -> dict[str, Any]:
 @mcp.tool()
 def vm_suspend() -> dict[str, Any]:
     """Suspend the VM to free host RAM while preserving all open VPN/mstsc/Xshell sessions."""
+    try:
+        _request("POST", "/keepalive", json_body={"enabled": False}, timeout=HEALTH_PROBE_TIMEOUT)
+    except Exception:
+        pass
     return _require_vm().suspend()
 
 
@@ -274,9 +368,71 @@ def request_human_takeover(reason: str, open_vm_window: bool = True) -> dict[str
     }
 
 
+@mcp.tool()
+def vm_keepalive(
+    enabled: bool = True,
+    interval_sec: int = 90,
+    ttl_minutes: int = 120,
+    x: int = -1,
+    y: int = -1,
+) -> dict[str, Any]:
+    """Enable or disable a TTL-bounded idle mouse-nudge keepalive inside the VM to prevent bastion/WebRDP session timeouts during local coding."""
+    return _request(
+        "POST",
+        "/keepalive",
+        json_body={
+            "enabled": bool(enabled),
+            "interval_sec": max(15, min(int(interval_sec), 1800)),
+            "ttl_minutes": max(1, min(int(ttl_minutes), 720)),
+            "x": int(x),
+            "y": int(y),
+        },
+    )
+
+
+@mcp.tool()
+def vm_session_state(
+    action: str = "get",
+    state: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Read or persist lightweight VM desktop runtime notes (active site, terminal region, taskbar coords, CDP tab IDs) across subagents.
+
+    action: get | merge | set | clear.
+    """
+    act = str(action).strip().lower()
+    if act not in SUPPORTED_SESSION_STATE_ACTIONS:
+        raise ValueError(f"Unsupported session state action: {action!r}. Expected one of {sorted(SUPPORTED_SESSION_STATE_ACTIONS)}")
+    if act == "get":
+        return _request("GET", "/session/state")
+    if act in ("merge", "set") and (state is None or not isinstance(state, dict)):
+        raise ValueError(f"state must be a dict when action={act!r}")
+    return _request("POST", "/session/state", json_body={"action": act, "state": state or {}})
+
+
 # ---------------------------------------------------------------------------
-# 2. Screen Capture & Window Management (Zero Host Mouse/Keyboard Usage)
+# 2. Screen Capture, Offline Host OCR & Window Management
 # ---------------------------------------------------------------------------
+
+
+def _fetch_worker_screenshot(
+    *,
+    max_width: int = 1280,
+    quality: int = 80,
+    grid: bool = False,
+    norm_region: list[int] | None = None,
+    grayscale: bool = False,
+    skip_if_unchanged: bool = False,
+) -> dict[str, Any]:
+    params: dict[str, Any] = {"max_width": max_width, "quality": quality}
+    if grid:
+        params["grid"] = "true"
+    if norm_region is not None:
+        params["region"] = ",".join(str(v) for v in norm_region)
+    if grayscale:
+        params["grayscale"] = "true"
+    if skip_if_unchanged:
+        params["skip_if_unchanged"] = "true"
+    return _request("GET", "/screenshot", params=params)
 
 
 @mcp.tool()
@@ -285,16 +441,31 @@ def vm_screenshot(
     quality: int = 80,
     grid: bool = False,
     region: list[int] | None = None,
-) -> list[ImageContent | TextContent]:
-    """Capture the VM screen in the background. Supports optional coordinate grid overlay and [x, y, w, h] HD region crop."""
+    ocr: bool = False,
+    ocr_boxes: bool = False,
+    include_image: bool = True,
+    grayscale: bool = False,
+    skip_if_unchanged: bool = False,
+) -> list[ImageContent | TextContent] | dict[str, Any]:
+    """Capture the VM screen in the background.
+
+    Pass ocr=True, include_image=False to return pure OCR text JSON in 1 turn without saving/reading an image file.
+    """
     norm_region = _normalize_region(region)
-    params: dict[str, Any] = {"max_width": max_width, "quality": quality}
-    if grid:
-        params["grid"] = "true"
-    if norm_region is not None:
-        params["region"] = ",".join(str(v) for v in norm_region)
-    data = _request("GET", "/screenshot", params=params)
-    return _screenshot_to_content(data)
+    data = _fetch_worker_screenshot(
+        max_width=max_width,
+        quality=quality,
+        grid=grid,
+        norm_region=norm_region,
+        grayscale=grayscale,
+        skip_if_unchanged=skip_if_unchanged,
+    )
+    return _format_screenshot_output(
+        data,
+        ocr=ocr,
+        ocr_boxes=ocr_boxes,
+        include_image=include_image,
+    )
 
 
 @mcp.tool()
@@ -310,7 +481,7 @@ def vm_focus_window(title_contains: str = "", pid: int = 0) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# 3. Mouse, Keyboard, Batch & Clipboard Tools (Executed Inside VM via SendInput)
+# 3. Mouse, Keyboard, Batch (with wait_text / click_text / fill_file_dialog) & Clipboard
 # ---------------------------------------------------------------------------
 
 
@@ -370,6 +541,151 @@ def vm_hotkey(keys: list[str]) -> dict[str, Any]:
     return _request("POST", "/keyboard/hotkey", json_body={"keys": keys})
 
 
+def _estimate_worker_batch_ms(worker_actions: list[dict[str, Any]]) -> int:
+    estimated_ms = 0
+    for action in worker_actions:
+        act_type = str(action.get("type", "")).strip().lower()
+        if act_type == "sleep":
+            estimated_ms += max(0, min(int(action.get("ms", 0)), 15000))
+        elif act_type == "wait_settle":
+            estimated_ms += max(200, min(int(action.get("timeout_ms", 6000)), 30000))
+        elif act_type == "fill_file_dialog":
+            estimated_ms += max(500, min(int(action.get("timeout_ms", 8000)), 30000)) + 2500
+        else:
+            estimated_ms += 400
+    return estimated_ms
+
+
+def _run_host_wait_text(action: dict[str, Any], default_region: list[int] | None, step_index: int) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    contains = str(action.get("contains", "") or "")
+    regex = str(action.get("regex", "") or "")
+    case_sensitive = bool(action.get("case_sensitive", False))
+    step_region = _normalize_region(action.get("region")) if action.get("region") is not None else default_region
+    timeout_ms = max(500, min(int(action.get("timeout_ms", 30000)), 90000))
+    interval_ms = max(250, min(int(action.get("interval_ms", 1500)), 10000))
+    required = bool(action.get("required", True))
+
+    started = time.monotonic()
+    deadline = started + timeout_ms / 1000.0
+    polls = 0
+    last_shot: dict[str, Any] | None = None
+    last_ocr_text = ""
+
+    while True:
+        shot = _fetch_worker_screenshot(
+            max_width=0,
+            quality=85,
+            grid=False,
+            norm_region=step_region,
+            grayscale=False,
+            skip_if_unchanged=(polls > 0),
+        )
+        polls += 1
+        if not shot.get("unchanged"):
+            last_shot = shot
+            ocr_data = recognize_screenshot_data(shot)
+            last_ocr_text = str(ocr_data.get("ocr_text", ""))
+            matched, matched_text = match_wait_condition(
+                ocr_data,
+                contains=contains,
+                regex=regex,
+                case_sensitive=case_sensitive,
+            )
+            if matched:
+                elapsed_ms = int(round((time.monotonic() - started) * 1000))
+                return (
+                    {
+                        "index": step_index,
+                        "type": "wait_text",
+                        "ok": True,
+                        "matched": True,
+                        "matched_text": matched_text,
+                        "ocr_text": last_ocr_text,
+                        "polls": polls,
+                        "elapsed_ms": elapsed_ms,
+                    },
+                    last_shot,
+                )
+
+        now = time.monotonic()
+        if now >= deadline:
+            elapsed_ms = int(round((now - started) * 1000))
+            step_res: dict[str, Any] = {
+                "index": step_index,
+                "type": "wait_text",
+                "ok": not required,
+                "matched": False,
+                "timed_out": True,
+                "ocr_text": last_ocr_text,
+                "polls": polls,
+                "elapsed_ms": elapsed_ms,
+            }
+            if required:
+                step_res["error"] = f"wait_text timed out after {timeout_ms}ms waiting for {contains or regex!r}"
+            return step_res, last_shot
+
+        remaining = deadline - now
+        time.sleep(min(interval_ms / 1000.0, max(0.05, remaining)))
+
+
+def _run_host_click_text(action: dict[str, Any], default_region: list[int] | None, step_index: int) -> tuple[dict[str, Any], dict[str, Any]]:
+    text = str(action.get("text", "") or "")
+    contains = str(action.get("contains", "") or "")
+    regex = str(action.get("regex", "") or "")
+    target_idx = max(0, int(action.get("index", 0)))
+    case_sensitive = bool(action.get("case_sensitive", False))
+    button = str(action.get("button", "left") or "left")
+    clicks = max(1, min(int(action.get("clicks", 1)), 3))
+    offset_x = int(action.get("offset_x", 0))
+    offset_y = int(action.get("offset_y", 0))
+    required = bool(action.get("required", True))
+    step_region = _normalize_region(action.get("region")) if action.get("region") is not None else default_region
+
+    shot = _fetch_worker_screenshot(
+        max_width=0,
+        quality=88,
+        grid=False,
+        norm_region=step_region,
+    )
+    ocr_data = recognize_screenshot_data(shot)
+    hit = locate_text_target(
+        ocr_data,
+        text=text,
+        contains=contains,
+        regex=regex,
+        index=target_idx,
+        case_sensitive=case_sensitive,
+    )
+    if hit is None:
+        step_res: dict[str, Any] = {
+            "index": step_index,
+            "type": "click_text",
+            "ok": not required,
+            "matched": False,
+            "ocr_text": ocr_data.get("ocr_text", ""),
+        }
+        if required:
+            step_res["error"] = f"click_text target not found on screen: {text or contains or regex!r}"
+        return step_res, shot
+
+    click_x = int(hit["x"]) + offset_x
+    click_y = int(hit["y"]) + offset_y
+    _request("POST", "/mouse/click", json_body={"x": click_x, "y": click_y, "button": button, "clicks": clicks})
+    return (
+        {
+            "index": step_index,
+            "type": "click_text",
+            "ok": True,
+            "matched": True,
+            "matched_text": hit["matched_text"],
+            "x": click_x,
+            "y": click_y,
+            "rect": hit["rect"],
+        },
+        shot,
+    )
+
+
 @mcp.tool()
 def vm_act_batch(
     actions: list[dict[str, Any]],
@@ -378,15 +694,24 @@ def vm_act_batch(
     region: list[int] | None = None,
     max_width: int = 1280,
     quality: int = 80,
+    ocr: bool = False,
+    ocr_boxes: bool = False,
+    include_image: bool = True,
+    grayscale: bool = False,
+    skip_if_unchanged: bool = False,
     confirm_dangerous: bool = False,
 ) -> list[ImageContent | TextContent] | dict[str, Any]:
-    """Execute a sequence of GUI actions in one round-trip, optionally capturing a final screenshot.
+    """Execute a sequence of GUI and host-OCR actions in one round-trip, optionally returning a screenshot or pure OCR text.
 
-    Supported action types: click, move, drag, scroll, focus_window, hotkey, type, paste, sleep (max 15000ms), wait_settle.
-    All 'type' and 'paste' actions are validated by safety.py before execution; any unsafe step blocks the whole batch.
+    Supported action types:
+    - GUI primitives: click, move, drag, scroll, focus_window, hotkey, type, paste, sleep (max 15000ms), wait_settle (supports region & require_change_first)
+    - Win32 file dialog: fill_file_dialog ({type: 'fill_file_dialog', path: 'C:\\\\cua_tmp\\\\pkg.tar.gz', timeout_ms?: 8000})
+    - Host offline OCR: wait_text ({type: 'wait_text', contains?|regex?, region?, timeout_ms?: 30000, interval_ms?: 1500}),
+      click_text ({type: 'click_text', text?|contains?|regex?, region?, index?: 0, button?: 'left', clicks?: 1})
+    All 'type'/'paste' payloads and 'fill_file_dialog' paths are validated by safety.py before execution.
     """
     norm_region = _normalize_region(region)
-    estimated_ms = 0
+    has_host_vision_step = False
 
     for idx, action in enumerate(actions):
         if not isinstance(action, dict):
@@ -400,37 +725,140 @@ def vm_act_batch(
             is_safe, reason = check_command_safety(text)
             if not is_safe and not confirm_dangerous:
                 return _blocked_response(reason, text, step_index=idx, action_type=act_type)
-
-        if act_type == "sleep":
-            ms = max(0, min(int(action.get("ms", 0)), 15000))
-            estimated_ms += ms
+        elif act_type == "fill_file_dialog":
+            fd_path = str(action.get("path", "")).strip()
+            if not fd_path:
+                raise ValueError(f"fill_file_dialog at index {idx} requires a non-empty 'path'")
+            path_ok, path_reason = check_vm_file_path(fd_path)
+            if not path_ok and not confirm_dangerous:
+                return _blocked_path_response(path_reason, fd_path, step_index=idx, action_type=act_type)
         elif act_type == "wait_settle":
-            t_ms = max(200, min(int(action.get("timeout_ms", 6000)), 30000))
-            estimated_ms += t_ms
-        else:
-            estimated_ms += 400
+            if action.get("region") is not None:
+                _normalize_region(action.get("region"))
+        elif act_type == "wait_text":
+            has_host_vision_step = True
+            if not str(action.get("contains", "")).strip() and not str(action.get("regex", "")).strip():
+                raise ValueError(f"wait_text at index {idx} requires 'contains' or 'regex'")
+            if action.get("region") is not None:
+                _normalize_region(action.get("region"))
+        elif act_type == "click_text":
+            has_host_vision_step = True
+            if (
+                not str(action.get("text", "")).strip()
+                and not str(action.get("contains", "")).strip()
+                and not str(action.get("regex", "")).strip()
+            ):
+                raise ValueError(f"click_text at index {idx} requires 'text', 'contains', or 'regex'")
+            if action.get("region") is not None:
+                _normalize_region(action.get("region"))
 
-    req_timeout = max(float(CONFIG.get("request_timeout_sec", 30)), estimated_ms / 1000.0 + 20.0)
-    payload: dict[str, Any] = {
-        "actions": actions,
-        "screenshot_after": screenshot_after,
-        "grid": grid,
-        "max_width": max_width,
-        "quality": quality,
-    }
-    if norm_region is not None:
-        payload["region"] = norm_region
-
-    data = _request("POST", "/actions/batch", json_body=payload, timeout=req_timeout)
-    shot = data.get("screenshot")
-    if isinstance(shot, dict) and "image_base64" in shot:
-        extra = {
-            "ok": data.get("ok", True),
-            "executed": data.get("executed", len(actions)),
-            "results": data.get("results", []),
+    # Fast path: single round-trip directly to VM Worker
+    if not has_host_vision_step:
+        estimated_ms = _estimate_worker_batch_ms(actions)
+        req_timeout = max(float(CONFIG.get("request_timeout_sec", 30)), estimated_ms / 1000.0 + 20.0)
+        payload: dict[str, Any] = {
+            "actions": actions,
+            "screenshot_after": screenshot_after,
+            "grid": grid,
+            "max_width": max_width,
+            "quality": quality,
         }
-        return _screenshot_to_content(shot, extra_meta=extra)
-    return data
+        if norm_region is not None:
+            payload["region"] = norm_region
+        if grayscale:
+            payload["grayscale"] = True
+        if skip_if_unchanged:
+            payload["skip_if_unchanged"] = True
+
+        data = _request("POST", "/actions/batch", json_body=payload, timeout=req_timeout)
+        shot = data.get("screenshot")
+        if isinstance(shot, dict) and ("image_base64" in shot or shot.get("unchanged") is True):
+            extra = {
+                "ok": data.get("ok", True),
+                "executed": data.get("executed", len(actions)),
+                "results": data.get("results", []),
+            }
+            return _format_screenshot_output(
+                shot,
+                extra_meta=extra,
+                ocr=ocr,
+                ocr_boxes=ocr_boxes,
+                include_image=include_image,
+            )
+        return data
+
+    # Host-orchestrated segmented path for wait_text / click_text
+    all_results: list[dict[str, Any]] = []
+    pending_worker: list[tuple[int, dict[str, Any]]] = []
+    batch_ok = True
+    batch_error: str | None = None
+
+    def _flush_worker_segment() -> None:
+        nonlocal pending_worker
+        if not pending_worker:
+            return
+        seg_actions = [a for _, a in pending_worker]
+        seg_indices = [orig_i for orig_i, _ in pending_worker]
+        pending_worker = []
+        seg_timeout = max(float(CONFIG.get("request_timeout_sec", 30)), _estimate_worker_batch_ms(seg_actions) / 1000.0 + 20.0)
+        seg_res = _request(
+            "POST",
+            "/actions/batch",
+            json_body={"actions": seg_actions, "screenshot_after": False},
+            timeout=seg_timeout,
+        )
+        raw_step_list = list(seg_res.get("results") or [])
+        for local_i, orig_idx in enumerate(seg_indices):
+            item = dict(raw_step_list[local_i]) if local_i < len(raw_step_list) else {"type": seg_actions[local_i]["type"], "ok": True}
+            item["index"] = orig_idx
+            all_results.append(item)
+
+    for idx, action in enumerate(actions):
+        act_type = str(action.get("type", "")).strip().lower()
+        if act_type in WORKER_BATCH_ACTIONS:
+            pending_worker.append((idx, action))
+            continue
+
+        _flush_worker_segment()
+        if act_type == "wait_text":
+            step_res, _ = _run_host_wait_text(action, norm_region, idx)
+        else:
+            step_res, _ = _run_host_click_text(action, norm_region, idx)
+        all_results.append(step_res)
+        if not step_res.get("ok", True):
+            batch_ok = False
+            batch_error = str(step_res.get("error") or f"{act_type} failed at step {idx}")
+            break
+
+    if batch_ok and pending_worker:
+        _flush_worker_segment()
+
+    summary_meta: dict[str, Any] = {
+        "ok": batch_ok,
+        "executed": len(all_results),
+        "results": all_results,
+    }
+    if batch_error:
+        summary_meta["error"] = batch_error
+
+    if screenshot_after:
+        final_shot = _fetch_worker_screenshot(
+            max_width=max_width,
+            quality=quality,
+            grid=grid,
+            norm_region=norm_region,
+            grayscale=grayscale,
+            skip_if_unchanged=skip_if_unchanged,
+        )
+        return _format_screenshot_output(
+            final_shot,
+            extra_meta=summary_meta,
+            ocr=ocr,
+            ocr_boxes=ocr_boxes,
+            include_image=include_image,
+        )
+
+    return summary_meta
 
 
 @mcp.tool()
@@ -446,11 +874,15 @@ def vm_clipboard_set(text: str) -> dict[str, Any]:
 
 
 @mcp.tool()
-def vm_clipboard_set_files(paths: list[str]) -> dict[str, Any]:
+def vm_clipboard_set_files(paths: list[str], confirm_dangerous: bool = False) -> dict[str, Any]:
     """Write a FileDropList (file paths inside the VM) into the VM clipboard via STA thread for RDP/Explorer paste."""
     cleaned = [str(p).strip() for p in paths if str(p).strip()]
     if not cleaned:
         raise ValueError("paths must be a non-empty list of VM file paths")
+    for p in cleaned:
+        ok, reason = check_vm_file_path(p)
+        if not ok and not confirm_dangerous:
+            return _blocked_path_response(reason, p)
     return _request("POST", "/clipboard/files", json_body={"paths": cleaned})
 
 
@@ -519,13 +951,16 @@ def vm_rdp_exec(
 
 
 @mcp.tool()
-def vm_upload_file(local_path: str, vm_dest_path: str) -> dict[str, Any]:
+def vm_upload_file(local_path: str, vm_dest_path: str, confirm_dangerous: bool = False) -> dict[str, Any]:
     """Stream-upload a local host file directly to the VM and verify SHA256 integrity."""
     src = Path(local_path)
     if not src.exists() or not src.is_file():
         raise FileNotFoundError(f"Local file not found: {local_path}")
     if not vm_dest_path or not vm_dest_path.strip():
         raise ValueError("vm_dest_path must not be empty")
+    path_ok, path_reason = check_vm_file_path(vm_dest_path)
+    if not path_ok and not confirm_dangerous:
+        return _blocked_path_response(path_reason, vm_dest_path)
 
     local_size = src.stat().st_size
     hasher = hashlib.sha256()
@@ -568,10 +1003,14 @@ def vm_upload_file(local_path: str, vm_dest_path: str) -> dict[str, Any]:
 
 
 @mcp.tool()
-def vm_download_file(vm_path: str, local_dest_path: str) -> dict[str, Any]:
+def vm_download_file(vm_path: str, local_dest_path: str, confirm_dangerous: bool = False) -> dict[str, Any]:
     """Stream-download a file from the VM to the local host and verify SHA256 if provided."""
     if not vm_path or not vm_path.strip():
         raise ValueError("vm_path must not be empty")
+    path_ok, path_reason = check_vm_file_path(vm_path)
+    if not path_ok and not confirm_dangerous:
+        return _blocked_path_response(path_reason, vm_path)
+
     dest = Path(local_dest_path)
     dest.parent.mkdir(parents=True, exist_ok=True)
 
@@ -665,9 +1104,13 @@ def vm_cdp_tabs(
     title_contains: str = "",
     url: str = "",
     wait_ms: int = 2000,
+    include_iframes: bool = False,
     cdp_port: int = 9222,
 ) -> dict[str, Any]:
-    """Manage browser tabs via CDP without screenshots. action: list | new | activate | navigate | close."""
+    """Manage browser tabs (and optional cross-origin OOPIF iframe targets) via CDP without screenshots.
+
+    action: list | new | activate | navigate | close.
+    """
     port = _validate_cdp_port(cdp_port)
     act = str(action).strip().lower()
     if act not in SUPPORTED_CDP_TAB_ACTIONS:
@@ -675,20 +1118,18 @@ def vm_cdp_tabs(
     if act == "navigate" and not str(url).strip():
         raise ValueError("url is required when action='navigate'")
     req_timeout = max(float(CONFIG.get("request_timeout_sec", 30)), max(0, int(wait_ms)) / 1000.0 + 15.0)
-    return _request(
-        "POST",
-        "/cdp/tabs",
-        json_body={
-            "cdp_port": port,
-            "action": act,
-            "target_id": target_id,
-            "url_contains": url_contains,
-            "title_contains": title_contains,
-            "url": url,
-            "wait_ms": max(0, min(int(wait_ms), 20000)),
-        },
-        timeout=req_timeout,
-    )
+    body: dict[str, Any] = {
+        "cdp_port": port,
+        "action": act,
+        "target_id": target_id,
+        "url_contains": url_contains,
+        "title_contains": title_contains,
+        "url": url,
+        "wait_ms": max(0, min(int(wait_ms), 20000)),
+    }
+    if include_iframes:
+        body["include_iframes"] = True
+    return _request("POST", "/cdp/tabs", json_body=body, timeout=req_timeout)
 
 
 @mcp.tool()
@@ -703,10 +1144,7 @@ def vm_cdp_inspect(
     max_text_len: int = 4000,
     cdp_port: int = 9222,
 ) -> dict[str, Any]:
-    """Inspect a browser tab's interactive DOM controls, visible text, and xterm.js/WebSSH terminal buffer via CDP (zero screenshots).
-
-    Always surfaces hidden <input type='file'> elements so uploads can be injected directly via vm_cdp_set_files.
-    """
+    """Inspect a browser tab's interactive DOM controls (piercing same-origin iframes & shadowRoot), visible text, and xterm.js/WebSSH buffer via CDP."""
     port = _validate_cdp_port(cdp_port)
     return _request(
         "POST",
@@ -737,7 +1175,7 @@ def vm_cdp_act(
     cdp_port: int = 9222,
     confirm_dangerous: bool = False,
 ) -> dict[str, Any]:
-    """Execute zero-screenshot browser & WebSSH actions via CDP in one round-trip.
+    """Execute zero-screenshot browser & WebSSH actions via CDP (auto-piercing same-origin iframes) in one round-trip.
 
     Supported action types:
     - fill: {type: 'fill', selector?|placeholder?|name?, text: str, press_enter?: bool} (Vue/ElementUI v-model compatible)
@@ -809,28 +1247,85 @@ def vm_cdp_set_files(
     paths: list[str],
     selector: str = "",
     index: int = 0,
+    trigger_selector: str = "",
+    trigger_text: str = "",
     target_id: str = "",
     url_contains: str = "",
     title_contains: str = "",
     cdp_port: int = 9222,
+    confirm_dangerous: bool = False,
 ) -> dict[str, Any]:
-    """Silently inject one or more VM file paths into a browser <input type='file'> via CDP DOM.setFileInputFiles (no OS file dialog, zero screenshots)."""
+    """Silently inject VM file paths into a browser upload control via CDP (zero OS file dialogs, zero screenshots).
+
+    Supports both static/hidden <input type='file'> (piercing shadowRoot & same-origin iframes) and dynamically created
+    file choosers by passing trigger_selector or trigger_text (uses Page.setInterceptFileChooserDialog + trusted click).
+    """
     port = _validate_cdp_port(cdp_port)
     cleaned = [str(p).strip() for p in paths if str(p).strip()]
     if not cleaned:
         raise ValueError("paths must be a non-empty list of VM file paths")
+    for p in cleaned:
+        ok, reason = check_vm_file_path(p)
+        if not ok and not confirm_dangerous:
+            return _blocked_path_response(reason, p)
+
+    body: dict[str, Any] = {
+        "cdp_port": port,
+        "target_id": target_id,
+        "url_contains": url_contains,
+        "title_contains": title_contains,
+        "selector": selector,
+        "index": max(0, int(index)),
+        "paths": cleaned,
+    }
+    if trigger_selector:
+        body["trigger_selector"] = trigger_selector
+    if trigger_text:
+        body["trigger_text"] = trigger_text
+    return _request("POST", "/cdp/files", json_body=body)
+
+
+@mcp.tool()
+def vm_cdp_download(
+    action: str = "configure",
+    download_dir: str = r"C:\cua_tmp\downloads",
+    filename_contains: str = "",
+    timeout_ms: int = 30000,
+    since_utc_ticks: int = 0,
+    cdp_port: int = 9222,
+    confirm_dangerous: bool = False,
+) -> dict[str, Any]:
+    """Configure silent browser downloads via CDP Browser.setDownloadBehavior and await/inspect completed files with SHA256.
+
+    action:
+    - configure: point browser silent downloads to download_dir and return baseline_utc_ticks
+    - wait: wait up to timeout_ms for a finished file (after .crdownload disappears) and return path, size, sha256
+    - latest: inspect the newest completed file in download_dir
+    """
+    port = _validate_cdp_port(cdp_port)
+    act = str(action).strip().lower()
+    if act not in SUPPORTED_CDP_DOWNLOAD_ACTIONS:
+        raise ValueError(f"Unsupported CDP download action: {action!r}. Expected one of {sorted(SUPPORTED_CDP_DOWNLOAD_ACTIONS)}")
+    if not download_dir or not download_dir.strip():
+        raise ValueError("download_dir must not be empty")
+    ok, reason = check_vm_file_path(download_dir)
+    if not ok and not confirm_dangerous:
+        return _blocked_path_response(reason, download_dir)
+
+    clamped_timeout = max(1000, min(int(timeout_ms), 180000))
+    req_timeout = max(float(CONFIG.get("request_timeout_sec", 30)), clamped_timeout / 1000.0 + 15.0)
     return _request(
         "POST",
-        "/cdp/files",
+        "/cdp/download",
         json_body={
             "cdp_port": port,
-            "target_id": target_id,
-            "url_contains": url_contains,
-            "title_contains": title_contains,
-            "selector": selector,
-            "index": max(0, int(index)),
-            "paths": cleaned,
+            "action": act,
+            "download_dir": download_dir.strip(),
+            "filename_contains": filename_contains,
+            "timeout_ms": clamped_timeout,
+            "since_utc_ticks": int(since_utc_ticks),
         },
+        timeout=req_timeout,
     )
 
 
