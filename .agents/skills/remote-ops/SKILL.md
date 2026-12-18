@@ -48,10 +48,11 @@ Avoid accumulating dozens of disposable screenshots in the main conversation:
      - Remote `.NET` `appsettings*.json` parsing: field-edited configs frequently contain UTF-8 BOM, `//` or `/* */` comments, and trailing commas (`JSONC`). Never call bare `json.load()` — strip comments/trailing commas with `utf-8-sig`, and read DB credentials dynamically from remote config rather than hardcoding secrets in scripts.
      - Backup & rollback staging: every remote mutation script must first back up affected DB rows (`\copy ... WITH CSV HEADER`) and binaries into `/root/backup_<site>_<YYYYMMDD>/` alongside one-click `rollback_*.sh` / `rollback_*.sql`.
    - For domestic Linux + UXDB/Vastbase sites (Kylin V10 DevExpress/SkiaSharp font isolation, cross-VLAN SNAT device collection diagnostics, and TMon-free FDW `提取/补录` SQL templates), consult [linux-domestic-db-playbooks.md](./references/linux-domestic-db-playbooks.md).
-2. **Prefer text channels over GUI / vision**:
-   - Bidirectional clipboard sites: use `vm_rdp_exec`, `vm_clipboard_get`, or `vm_read_xshell_log` to retrieve plain text directly.
-   - API / DB verification: call test APIs or query test DBs via script instead of clicking through web UIs repetitively; reserve browser UI clicks for final smoke verification.
-   - One-way clipboard sites: follow [one-way-clipboard-sop.md](./references/one-way-clipboard-sop.md) (file transfer + full `report.txt` on remote disk + `Clear-Host` + `<=25`-line fixed-width console summary).
+2. **Prefer text channels & Chrome CDP over GUI / vision**:
+   - **Web VPN / Web bastion / H5 WebSSH / H5 SFTP**: use `vm_cdp_launch`, `vm_cdp_tabs`, `vm_cdp_inspect`, `vm_cdp_act`, and `vm_cdp_set_files` for zero-screenshot login, Vue/ElementUI dropdown & form automation, silent `<input type="file">` upload injection (bypassing OS file dialogs), and `xterm.js` WebSSH terminal execution/output reading. Note: CDP cannot see inside WebRDP/H5-RDP `<canvas>` remote desktops once connected.
+   - **Bidirectional clipboard sites**: use `vm_rdp_exec`, `vm_clipboard_get`, or `vm_read_xshell_log` to retrieve plain text directly.
+   - **API / DB verification**: call test APIs or query test DBs via script instead of clicking through web UIs repetitively; reserve browser UI clicks for final smoke verification.
+   - **One-way clipboard sites**: follow [one-way-clipboard-sop.md](./references/one-way-clipboard-sop.md) (file transfer + full `report.txt` on remote disk + `Clear-Host` + `<=25`-line fixed-width console summary).
 3. **Minimize screenshot count and size**:
    - Combine deterministic GUI sequences into a single `vm_act_batch` call; set `screenshot_after: false` for intermediate batches that do not need visual branching.
    - Do **not** blindly chain uncertain GUI steps (first-time installers, unknown dialogs, UAC prompts) — pause to inspect at decision points.

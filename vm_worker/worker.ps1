@@ -34,10 +34,13 @@ using System.Drawing.Imaging;
 using System.Drawing.Text;
 using System.IO;
 using System.Linq;
+using System.Net;
+using System.Net.WebSockets;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
+using System.Web.Script.Serialization;
 using System.Windows.Forms;
 
 public static class NativeOps
@@ -767,13 +770,1596 @@ public static class NativeOps
 }
 "@
 
-Add-Type -TypeDefinition $csharpCode -ReferencedAssemblies System.Drawing, System.Windows.Forms, System.Core
+$cdpCsharpCode = @'
+public sealed class CdpSession : IDisposable
+{
+    private ClientWebSocket _ws;
+    private int _nextId;
+
+    private static JavaScriptSerializer CreateSerializer()
+    {
+        var ser = new JavaScriptSerializer();
+        ser.MaxJsonLength = int.MaxValue;
+        ser.RecursionLimit = 128;
+        return ser;
+    }
+
+    public CdpSession(string wsUrl, int connectTimeoutMs)
+    {
+        if (string.IsNullOrWhiteSpace(wsUrl))
+            throw new ArgumentException("Missing webSocketDebuggerUrl for CDP target");
+
+        Uri uri = new Uri(wsUrl);
+        if (!string.Equals(uri.Scheme, "ws", StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException("Unsupported CDP WebSocket scheme: " + uri.Scheme);
+        if (!string.Equals(uri.Host, "127.0.0.1", StringComparison.OrdinalIgnoreCase) &&
+            !string.Equals(uri.Host, "localhost", StringComparison.OrdinalIgnoreCase))
+        {
+            throw new InvalidOperationException("CDP WebSocket host must be local loopback: " + uri.Host);
+        }
+
+        _ws = new ClientWebSocket();
+        _ws.Options.Proxy = null;
+        _ws.Options.KeepAliveInterval = TimeSpan.FromSeconds(30);
+
+        int tMs = Math.Max(1000, Math.Min(30000, connectTimeoutMs));
+        using (var cts = new CancellationTokenSource(tMs))
+        {
+            _ws.ConnectAsync(uri, cts.Token).GetAwaiter().GetResult();
+        }
+    }
+
+    public Dictionary<string, object> Call(string method, Dictionary<string, object> parameters, int timeoutMs)
+    {
+        if (_ws == null || _ws.State != WebSocketState.Open)
+            throw new InvalidOperationException("CDP WebSocket session is not open");
+
+        int callId = Interlocked.Increment(ref _nextId);
+        var payload = new Dictionary<string, object>();
+        payload["id"] = callId;
+        payload["method"] = method;
+        payload["params"] = parameters != null ? parameters : new Dictionary<string, object>();
+
+        JavaScriptSerializer ser = CreateSerializer();
+        byte[] sendBytes = Encoding.UTF8.GetBytes(ser.Serialize(payload));
+        int tMs = Math.Max(1000, Math.Min(120000, timeoutMs));
+
+        using (var cts = new CancellationTokenSource(tMs))
+        {
+            _ws.SendAsync(new ArraySegment<byte>(sendBytes), WebSocketMessageType.Text, true, cts.Token).GetAwaiter().GetResult();
+
+            byte[] buffer = new byte[16384];
+            while (true)
+            {
+                string rawMsg;
+                using (var ms = new MemoryStream())
+                {
+                    while (true)
+                    {
+                        WebSocketReceiveResult recv = _ws.ReceiveAsync(new ArraySegment<byte>(buffer), cts.Token).GetAwaiter().GetResult();
+                        if (recv.MessageType == WebSocketMessageType.Close)
+                            throw new InvalidOperationException("CDP WebSocket closed while waiting for " + method);
+                        if (recv.Count > 0)
+                            ms.Write(buffer, 0, recv.Count);
+                        if (recv.EndOfMessage)
+                            break;
+                    }
+                    rawMsg = Encoding.UTF8.GetString(ms.ToArray());
+                }
+
+                if (string.IsNullOrWhiteSpace(rawMsg))
+                    continue;
+
+                var msg = ser.Deserialize<Dictionary<string, object>>(rawMsg);
+                if (msg == null || !msg.ContainsKey("id") || msg["id"] == null)
+                    continue;
+
+                int msgId = Convert.ToInt32(msg["id"]);
+                if (msgId != callId)
+                    continue;
+
+                if (msg.ContainsKey("error") && msg["error"] != null)
+                {
+                    string errText = ser.Serialize(msg["error"]);
+                    var errDict = msg["error"] as Dictionary<string, object>;
+                    if (errDict != null && errDict.ContainsKey("message") && errDict["message"] != null)
+                    {
+                        errText = errDict["message"].ToString();
+                        if (errDict.ContainsKey("data") && errDict["data"] != null)
+                            errText = errText + " (" + errDict["data"].ToString() + ")";
+                    }
+                    throw new InvalidOperationException("CDP " + method + " error: " + errText);
+                }
+
+                if (msg.ContainsKey("result") && msg["result"] is Dictionary<string, object>)
+                    return (Dictionary<string, object>)msg["result"];
+
+                return new Dictionary<string, object>();
+            }
+        }
+    }
+
+    public void Dispose()
+    {
+        if (_ws != null)
+        {
+            try
+            {
+                if (_ws.State == WebSocketState.Open)
+                {
+                    using (var cts = new CancellationTokenSource(500))
+                    {
+                        _ws.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "done", cts.Token).GetAwaiter().GetResult();
+                    }
+                }
+            }
+            catch { }
+            try { _ws.Dispose(); } catch { }
+            _ws = null;
+        }
+    }
+}
+
+public static class CdpOps
+{
+    private struct KeySpec
+    {
+        public string Key;
+        public string Code;
+        public int Vk;
+        public bool Shift;
+
+        public KeySpec(string key, string code, int vk, bool shift)
+        {
+            Key = key;
+            Code = code;
+            Vk = vk;
+            Shift = shift;
+        }
+    }
+
+    private static readonly Dictionary<char, KeySpec> AsciiKeyMap = BuildAsciiKeyMap();
+
+    private static Dictionary<char, KeySpec> BuildAsciiKeyMap()
+    {
+        var m = new Dictionary<char, KeySpec>();
+        for (char c = 'a'; c <= 'z'; c++)
+        {
+            char upper = char.ToUpperInvariant(c);
+            string code = "Key" + upper;
+            int vk = (int)upper;
+            m[c] = new KeySpec(c.ToString(), code, vk, false);
+            m[upper] = new KeySpec(upper.ToString(), code, vk, true);
+        }
+
+        string shiftedDigits = ")!@#$%^&*(";
+        for (int d = 0; d <= 9; d++)
+        {
+            char dc = (char)('0' + d);
+            string code = "Digit" + d.ToString();
+            int vk = 0x30 + d;
+            m[dc] = new KeySpec(dc.ToString(), code, vk, false);
+            m[shiftedDigits[d]] = new KeySpec(shiftedDigits[d].ToString(), code, vk, true);
+        }
+
+        m[' '] = new KeySpec(" ", "Space", 0x20, false);
+        m['-'] = new KeySpec("-", "Minus", 0xBD, false);
+        m['_'] = new KeySpec("_", "Minus", 0xBD, true);
+        m['='] = new KeySpec("=", "Equal", 0xBB, false);
+        m['+'] = new KeySpec("+", "Equal", 0xBB, true);
+        m['['] = new KeySpec("[", "BracketLeft", 0xDB, false);
+        m['{'] = new KeySpec("{", "BracketLeft", 0xDB, true);
+        m[']'] = new KeySpec("]", "BracketRight", 0xDD, false);
+        m['}'] = new KeySpec("}", "BracketRight", 0xDD, true);
+        m['\\'] = new KeySpec("\\", "Backslash", 0xDC, false);
+        m['|'] = new KeySpec("|", "Backslash", 0xDC, true);
+        m[';'] = new KeySpec(";", "Semicolon", 0xBA, false);
+        m[':'] = new KeySpec(":", "Semicolon", 0xBA, true);
+        m['\''] = new KeySpec("'", "Quote", 0xDE, false);
+        m['"'] = new KeySpec("\"", "Quote", 0xDE, true);
+        m['`'] = new KeySpec("`", "Backquote", 0xC0, false);
+        m['~'] = new KeySpec("~", "Backquote", 0xC0, true);
+        m[','] = new KeySpec(",", "Comma", 0xBC, false);
+        m['<'] = new KeySpec("<", "Comma", 0xBC, true);
+        m['.'] = new KeySpec(".", "Period", 0xBE, false);
+        m['>'] = new KeySpec(">", "Period", 0xBE, true);
+        m['/'] = new KeySpec("/", "Slash", 0xBF, false);
+        m['?'] = new KeySpec("?", "Slash", 0xBF, true);
+        return m;
+    }
+
+    private static JavaScriptSerializer CreateSerializer()
+    {
+        var ser = new JavaScriptSerializer();
+        ser.MaxJsonLength = int.MaxValue;
+        ser.RecursionLimit = 128;
+        return ser;
+    }
+
+    public static void ValidatePort(int port)
+    {
+        if (port < 1 || port > 65535)
+            throw new ArgumentOutOfRangeException("port", "CDP port must be between 1 and 65535");
+    }
+
+    private static string HttpRaw(string method, string url, int timeoutMs)
+    {
+        HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
+        req.Method = method;
+        req.Proxy = null;
+        req.KeepAlive = false;
+        req.Timeout = timeoutMs;
+        req.ReadWriteTimeout = timeoutMs;
+        if (string.Equals(method, "PUT", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(method, "POST", StringComparison.OrdinalIgnoreCase))
+        {
+            req.ContentLength = 0;
+        }
+
+        using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+        using (Stream s = resp.GetResponseStream())
+        using (StreamReader sr = new StreamReader(s, Encoding.UTF8))
+        {
+            return sr.ReadToEnd();
+        }
+    }
+
+    public static Dictionary<string, object> TryGetVersion(int port, int timeoutMs)
+    {
+        ValidatePort(port);
+        try
+        {
+            string raw = HttpRaw("GET", "http://127.0.0.1:" + port.ToString() + "/json/version", timeoutMs);
+            return CreateSerializer().Deserialize<Dictionary<string, object>>(raw);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    public static List<Dictionary<string, object>> ListPageTargets(int port)
+    {
+        ValidatePort(port);
+        string raw = HttpRaw("GET", "http://127.0.0.1:" + port.ToString() + "/json/list", 5000);
+        var items = CreateSerializer().Deserialize<List<Dictionary<string, object>>>(raw);
+        var pages = new List<Dictionary<string, object>>();
+        if (items == null) return pages;
+
+        foreach (var item in items)
+        {
+            if (item == null) continue;
+            string t = item.ContainsKey("type") && item["type"] != null ? item["type"].ToString() : "";
+            if (!string.Equals(t, "page", StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            var clean = new Dictionary<string, object>();
+            clean["id"] = item.ContainsKey("id") && item["id"] != null ? item["id"].ToString() : "";
+            clean["title"] = item.ContainsKey("title") && item["title"] != null ? item["title"].ToString() : "";
+            clean["url"] = item.ContainsKey("url") && item["url"] != null ? item["url"].ToString() : "";
+            clean["webSocketDebuggerUrl"] = item.ContainsKey("webSocketDebuggerUrl") && item["webSocketDebuggerUrl"] != null
+                ? item["webSocketDebuggerUrl"].ToString()
+                : "";
+            pages.Add(clean);
+        }
+        return pages;
+    }
+
+    public static List<Dictionary<string, object>> SanitizeTabs(List<Dictionary<string, object>> pages)
+    {
+        var list = new List<Dictionary<string, object>>();
+        if (pages == null) return list;
+        foreach (var p in pages)
+        {
+            var d = new Dictionary<string, object>();
+            d["id"] = p["id"];
+            d["title"] = p["title"];
+            d["url"] = p["url"];
+            list.Add(d);
+        }
+        return list;
+    }
+
+    public static Dictionary<string, object> SanitizeTab(Dictionary<string, object> page)
+    {
+        if (page == null) return null;
+        var d = new Dictionary<string, object>();
+        d["id"] = page.ContainsKey("id") ? page["id"] : "";
+        d["title"] = page.ContainsKey("title") ? page["title"] : "";
+        d["url"] = page.ContainsKey("url") ? page["url"] : "";
+        return d;
+    }
+
+    public static Dictionary<string, object> CreateNewTab(int port, string targetUrl)
+    {
+        ValidatePort(port);
+        string actualUrl = string.IsNullOrWhiteSpace(targetUrl) ? "about:blank" : targetUrl.Trim();
+        string endpoint = "http://127.0.0.1:" + port.ToString() + "/json/new?" + Uri.EscapeDataString(actualUrl);
+        string raw;
+        try
+        {
+            raw = HttpRaw("PUT", endpoint, 8000);
+        }
+        catch
+        {
+            raw = HttpRaw("GET", endpoint, 8000);
+        }
+        return CreateSerializer().Deserialize<Dictionary<string, object>>(raw);
+    }
+
+    public static Dictionary<string, object> ResolveTarget(int port, string targetId, string urlContains, string titleContains, bool createIfEmpty)
+    {
+        List<Dictionary<string, object>> pages = ListPageTargets(port);
+        if (pages.Count == 0 && createIfEmpty)
+        {
+            CreateNewTab(port, "about:blank");
+            Thread.Sleep(150);
+            pages = ListPageTargets(port);
+        }
+        if (pages.Count == 0)
+            throw new InvalidOperationException("No open browser page tabs found on CDP port " + port.ToString());
+
+        if (!string.IsNullOrWhiteSpace(targetId))
+        {
+            string tid = targetId.Trim();
+            foreach (var p in pages)
+            {
+                if (string.Equals(p["id"].ToString(), tid, StringComparison.OrdinalIgnoreCase))
+                    return p;
+            }
+            foreach (var p in pages)
+            {
+                if (p["id"].ToString().IndexOf(tid, StringComparison.OrdinalIgnoreCase) >= 0)
+                    return p;
+            }
+            throw new InvalidOperationException("No CDP tab matched target_id: " + tid);
+        }
+
+        if (!string.IsNullOrWhiteSpace(urlContains) || !string.IsNullOrWhiteSpace(titleContains))
+        {
+            foreach (var p in pages)
+            {
+                bool urlOk = string.IsNullOrWhiteSpace(urlContains) ||
+                             p["url"].ToString().IndexOf(urlContains.Trim(), StringComparison.OrdinalIgnoreCase) >= 0;
+                bool titleOk = string.IsNullOrWhiteSpace(titleContains) ||
+                               p["title"].ToString().IndexOf(titleContains.Trim(), StringComparison.OrdinalIgnoreCase) >= 0;
+                if (urlOk && titleOk)
+                    return p;
+            }
+            throw new InvalidOperationException("No CDP tab matched url_contains/title_contains filter");
+        }
+
+        return pages[0];
+    }
+
+    private static string ResolveBrowserExecutable(string preferredPath)
+    {
+        if (!string.IsNullOrWhiteSpace(preferredPath))
+        {
+            string full = Path.GetFullPath(preferredPath.Trim());
+            if (!File.Exists(full))
+                throw new FileNotFoundException("Browser executable not found: " + full);
+            return full;
+        }
+
+        string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        string[] candidates = new string[]
+        {
+            @"C:\Program Files\Google\Chrome\Application\chrome.exe",
+            @"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+            Path.Combine(localAppData, @"Google\Chrome\Application\chrome.exe"),
+            @"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+            @"C:\Program Files\Microsoft\Edge\Application\msedge.exe"
+        };
+
+        foreach (string c in candidates)
+        {
+            if (!string.IsNullOrEmpty(c) && File.Exists(c))
+                return c;
+        }
+        throw new FileNotFoundException("Neither Chrome nor Edge executable was found inside the VM");
+    }
+
+    private static string WaitReadyState(CdpSession session, int waitMs)
+    {
+        int limit = Math.Max(0, Math.Min(20000, waitMs));
+        Stopwatch sw = Stopwatch.StartNew();
+        string lastState = "unknown";
+        while (true)
+        {
+            try
+            {
+                var p = new Dictionary<string, object>();
+                p["expression"] = "document.readyState";
+                p["returnByValue"] = true;
+                var res = session.Call("Runtime.evaluate", p, 3000);
+                var rObj = res.ContainsKey("result") ? res["result"] as Dictionary<string, object> : null;
+                if (rObj != null && rObj.ContainsKey("value") && rObj["value"] != null)
+                {
+                    lastState = rObj["value"].ToString();
+                    if (lastState == "complete" || (lastState == "interactive" && sw.ElapsedMilliseconds >= 400))
+                        return lastState;
+                }
+            }
+            catch { }
+
+            if (sw.ElapsedMilliseconds >= limit)
+                break;
+            Thread.Sleep(150);
+        }
+        return lastState;
+    }
+
+    public static Dictionary<string, object> LaunchBrowser(int port, string url, bool newTab, string userDataDir, string browserPath, int waitMs)
+    {
+        ValidatePort(port);
+        string profileDir = string.IsNullOrWhiteSpace(userDataDir) ? @"C:\cua_chrome_profile" : Path.GetFullPath(userDataDir.Trim());
+        var ver = TryGetVersion(port, 1200);
+        bool alreadyRunning = (ver != null);
+        string resolvedExe = "";
+
+        if (!alreadyRunning)
+        {
+            resolvedExe = ResolveBrowserExecutable(browserPath);
+            Directory.CreateDirectory(profileDir);
+            string initUrl = string.IsNullOrWhiteSpace(url) ? "about:blank" : url.Trim();
+
+            string args = string.Format(
+                "--remote-debugging-port={0} --remote-debugging-address=127.0.0.1 --user-data-dir=\"{1}\" --remote-allow-origins=* --ignore-certificate-errors --no-first-run --no-default-browser-check --disable-popup-blocking --start-maximized --do-not-de-elevate \"{2}\"",
+                port,
+                profileDir,
+                initUrl
+            );
+
+            var psi = new ProcessStartInfo();
+            psi.FileName = resolvedExe;
+            psi.Arguments = args;
+            psi.UseShellExecute = false;
+            Process.Start(psi);
+
+            Stopwatch sw = Stopwatch.StartNew();
+            while (sw.ElapsedMilliseconds < 12000)
+            {
+                Thread.Sleep(200);
+                ver = TryGetVersion(port, 1000);
+                if (ver != null)
+                    break;
+            }
+            if (ver == null)
+                throw new TimeoutException("Timed out waiting for Chrome CDP listener on 127.0.0.1:" + port.ToString());
+        }
+
+        Dictionary<string, object> activeTarget = null;
+        if (alreadyRunning && !string.IsNullOrWhiteSpace(url))
+        {
+            string navUrl = url.Trim();
+            if (newTab)
+            {
+                var created = CreateNewTab(port, navUrl);
+                string createdId = created != null && created.ContainsKey("id") && created["id"] != null ? created["id"].ToString() : "";
+                Thread.Sleep(150);
+                activeTarget = ResolveTarget(port, createdId, "", "", true);
+            }
+            else
+            {
+                List<Dictionary<string, object>> existing = ListPageTargets(port);
+                Dictionary<string, object> chosen = null;
+                foreach (var p in existing)
+                {
+                    string u = p["url"].ToString();
+                    if (u == "about:blank" || u.StartsWith("chrome://newtab", StringComparison.OrdinalIgnoreCase) || u.StartsWith("edge://newtab", StringComparison.OrdinalIgnoreCase))
+                    {
+                        chosen = p;
+                        break;
+                    }
+                }
+                if (chosen == null)
+                    chosen = ResolveTarget(port, "", "", "", true);
+
+                using (var session = new CdpSession(chosen["webSocketDebuggerUrl"].ToString(), 5000))
+                {
+                    var navParams = new Dictionary<string, object>();
+                    navParams["url"] = navUrl;
+                    session.Call("Page.navigate", navParams, 10000);
+                    if (waitMs > 0)
+                        WaitReadyState(session, waitMs);
+                }
+                try { HttpRaw("GET", "http://127.0.0.1:" + port.ToString() + "/json/activate/" + chosen["id"].ToString(), 3000); } catch { }
+                activeTarget = ResolveTarget(port, chosen["id"].ToString(), "", "", true);
+            }
+        }
+        else
+        {
+            activeTarget = ResolveTarget(port, "", "", "", true);
+            if (!alreadyRunning && !string.IsNullOrWhiteSpace(url) && waitMs > 0)
+            {
+                using (var session = new CdpSession(activeTarget["webSocketDebuggerUrl"].ToString(), 5000))
+                {
+                    WaitReadyState(session, waitMs);
+                }
+                activeTarget = ResolveTarget(port, activeTarget["id"].ToString(), "", "", true);
+            }
+        }
+
+        List<Dictionary<string, object>> allTabs = ListPageTargets(port);
+        var outRes = new Dictionary<string, object>();
+        outRes["ok"] = true;
+        outRes["already_running"] = alreadyRunning;
+        outRes["cdp_port"] = port;
+        outRes["user_data_dir"] = profileDir;
+        outRes["browser"] = ver != null && ver.ContainsKey("Browser") ? ver["Browser"] : resolvedExe;
+        outRes["active_target"] = SanitizeTab(activeTarget);
+        outRes["tabs"] = SanitizeTabs(allTabs);
+        return outRes;
+    }
+
+    public static Dictionary<string, object> ManageTabs(int port, string action, string targetId, string urlContains, string titleContains, string url, int waitMs)
+    {
+        ValidatePort(port);
+        string act = string.IsNullOrWhiteSpace(action) ? "list" : action.Trim().ToLowerInvariant();
+        var res = new Dictionary<string, object>();
+        res["ok"] = true;
+        res["action"] = act;
+
+        if (act == "list")
+        {
+            res["tabs"] = SanitizeTabs(ListPageTargets(port));
+            return res;
+        }
+        else if (act == "new")
+        {
+            var created = CreateNewTab(port, url);
+            string cid = created != null && created.ContainsKey("id") && created["id"] != null ? created["id"].ToString() : "";
+            Thread.Sleep(150);
+            var target = ResolveTarget(port, cid, "", "", false);
+            if (!string.IsNullOrWhiteSpace(url) && waitMs > 0)
+            {
+                using (var session = new CdpSession(target["webSocketDebuggerUrl"].ToString(), 5000))
+                {
+                    res["ready_state"] = WaitReadyState(session, waitMs);
+                }
+                target = ResolveTarget(port, cid, "", "", false);
+            }
+            res["target"] = SanitizeTab(target);
+            res["tabs"] = SanitizeTabs(ListPageTargets(port));
+            return res;
+        }
+        else if (act == "activate")
+        {
+            var target = ResolveTarget(port, targetId, urlContains, titleContains, false);
+            HttpRaw("GET", "http://127.0.0.1:" + port.ToString() + "/json/activate/" + target["id"].ToString(), 4000);
+            try
+            {
+                using (var session = new CdpSession(target["webSocketDebuggerUrl"].ToString(), 4000))
+                {
+                    session.Call("Page.bringToFront", null, 3000);
+                }
+            }
+            catch { }
+            res["target"] = SanitizeTab(target);
+            res["tabs"] = SanitizeTabs(ListPageTargets(port));
+            return res;
+        }
+        else if (act == "navigate")
+        {
+            if (string.IsNullOrWhiteSpace(url))
+                throw new ArgumentException("url is required for tabs action 'navigate'");
+            var target = ResolveTarget(port, targetId, urlContains, titleContains, true);
+            using (var session = new CdpSession(target["webSocketDebuggerUrl"].ToString(), 5000))
+            {
+                var navParams = new Dictionary<string, object>();
+                navParams["url"] = url.Trim();
+                session.Call("Page.navigate", navParams, 10000);
+                if (waitMs > 0)
+                    res["ready_state"] = WaitReadyState(session, waitMs);
+            }
+            var refreshed = ResolveTarget(port, target["id"].ToString(), "", "", false);
+            res["target"] = SanitizeTab(refreshed);
+            res["tabs"] = SanitizeTabs(ListPageTargets(port));
+            return res;
+        }
+        else if (act == "close")
+        {
+            var target = ResolveTarget(port, targetId, urlContains, titleContains, false);
+            HttpRaw("GET", "http://127.0.0.1:" + port.ToString() + "/json/close/" + target["id"].ToString(), 4000);
+            Thread.Sleep(100);
+            res["closed_id"] = target["id"];
+            res["tabs"] = SanitizeTabs(ListPageTargets(port));
+            return res;
+        }
+        else
+        {
+            throw new ArgumentException("Unsupported tabs action: " + act);
+        }
+    }
+
+    private const string InspectJsBody = @"
+(function(opts) {
+    function cssEsc(s) {
+        if (window.CSS && CSS.escape) return CSS.escape(s);
+        return String(s).replace(/([^\w-])/g, '\\$1');
+    }
+    function attrEsc(s) {
+        return String(s).replace(/\\/g, '\\\\').replace(/""/g, '\\""');
+    }
+    function isVisible(el) {
+        if (!el || !el.getBoundingClientRect) return false;
+        var st = window.getComputedStyle(el);
+        if (!st || st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity) === 0) return false;
+        var r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0;
+    }
+    function buildSelector(el) {
+        if (!el || el.nodeType !== 1) return '';
+        var tag = el.tagName.toLowerCase();
+        if (el.id) {
+            var idSel = '#' + cssEsc(el.id);
+            try { if (document.querySelectorAll(idSel).length === 1) return idSel; } catch(e) {}
+        }
+        if (el.name) {
+            var nameSel = tag + '[name=""' + attrEsc(el.name) + '""]';
+            try { if (document.querySelectorAll(nameSel).length === 1) return nameSel; } catch(e) {}
+        }
+        var ph = el.getAttribute('placeholder');
+        if (ph) {
+            var phSel = tag + '[placeholder=""' + attrEsc(ph) + '""]';
+            try { if (document.querySelectorAll(phSel).length === 1) return phSel; } catch(e) {}
+        }
+        if (tag === 'input' && (el.type || '').toLowerCase() === 'file') {
+            var allFiles = document.querySelectorAll('input[type=""file""]');
+            if (allFiles.length === 1) return 'input[type=""file""]';
+        }
+        var parts = [];
+        var cur = el;
+        while (cur && cur.nodeType === 1 && cur !== document.documentElement) {
+            var t = cur.tagName.toLowerCase();
+            if (cur.id) {
+                var anchor = '#' + cssEsc(cur.id);
+                parts.unshift(anchor);
+                var candAnchor = parts.join(' > ');
+                try { if (document.querySelector(candAnchor) === el) return candAnchor; } catch(e) {}
+            } else {
+                var idx = 1;
+                var sib = cur.previousElementSibling;
+                while (sib) {
+                    if (sib.tagName === cur.tagName) idx++;
+                    sib = sib.previousElementSibling;
+                }
+                parts.unshift(t + ':nth-of-type(' + idx + ')');
+                var cand = parts.join(' > ');
+                try { if (document.querySelectorAll(cand).length === 1) return cand; } catch(e) {}
+            }
+            cur = cur.parentElement;
+        }
+        return parts.join(' > ');
+    }
+    function findXtermBufferText() {
+        var candidates = [];
+        if (window.term) candidates.push(window.term);
+        if (window.terminal) candidates.push(window.terminal);
+        if (window._term) candidates.push(window._term);
+
+        function scanObj(obj, depth) {
+            if (!obj || typeof obj !== 'object' || depth > 3) return null;
+            try {
+                if (obj.buffer && obj.buffer.active && typeof obj.buffer.active.getLine === 'function') return obj;
+            } catch(e) {}
+            if (depth === 3) return null;
+            var keys;
+            try { keys = Object.keys(obj); } catch(e) { return null; }
+            for (var i = 0; i < Math.min(keys.length, 40); i++) {
+                var k = keys[i];
+                if (k === '$parent' || k === '$root' || k === 'parent' || k === 'vnode' || k === 'subTree') continue;
+                var child = null;
+                try { child = obj[k]; } catch(e) {}
+                if (child && typeof child === 'object') {
+                    var hit = scanObj(child, depth + 1);
+                    if (hit) return hit;
+                }
+            }
+            return null;
+        }
+
+        for (var c = 0; c < candidates.length; c++) {
+            var hit0 = scanObj(candidates[c], 0);
+            if (hit0) {
+                return extractBufferLines(hit0.buffer.active);
+            }
+        }
+
+        var xEls = document.querySelectorAll('.xterm, [class*=""xterm""]');
+        for (var i = 0; i < xEls.length; i++) {
+            var cur = xEls[i];
+            var steps = 0;
+            while (cur && steps < 6) {
+                if (cur._xterm || cur.term || cur.terminal) {
+                    var t0 = scanObj(cur._xterm || cur.term || cur.terminal, 0);
+                    if (t0) return extractBufferLines(t0.buffer.active);
+                }
+                if (cur.__vue__) {
+                    var tv2 = scanObj(cur.__vue__.$refs, 0) || scanObj(cur.__vue__.$data, 0) || scanObj(cur.__vue__, 1);
+                    if (tv2) return extractBufferLines(tv2.buffer.active);
+                }
+                if (cur.__vueParentComponent) {
+                    var vc = cur.__vueParentComponent;
+                    var tv3 = scanObj(vc.refs, 0) || scanObj(vc.setupState, 0) || scanObj(vc.ctx, 1);
+                    if (tv3) return extractBufferLines(tv3.buffer.active);
+                }
+                cur = cur.parentElement;
+                steps++;
+            }
+        }
+
+        var rowsEl = document.querySelector('.xterm-rows');
+        if (rowsEl && rowsEl.innerText) {
+            return rowsEl.innerText;
+        }
+        return '';
+    }
+    function extractBufferLines(buf) {
+        try {
+            var len = buf.length || 0;
+            var start = Math.max(0, len - 120);
+            var lines = [];
+            for (var i = start; i < len; i++) {
+                var lineObj = buf.getLine(i);
+                if (lineObj && typeof lineObj.translateToString === 'function') {
+                    lines.push(lineObj.translateToString(true));
+                }
+            }
+            while (lines.length > 0 && !lines[lines.length - 1].trim()) {
+                lines.pop();
+            }
+            return lines.join('\n');
+        } catch(e) {
+            return '';
+        }
+    }
+
+    var root = document;
+    if (opts.selector) {
+        root = document.querySelector(opts.selector);
+        if (!root) {
+            return {
+                ok: false,
+                error: 'Scope selector not found: ' + opts.selector,
+                url: location.href,
+                title: document.title,
+                ready_state: document.readyState
+            };
+        }
+    }
+
+    var out = {
+        ok: true,
+        url: location.href,
+        title: document.title,
+        ready_state: document.readyState,
+        has_canvas: document.querySelectorAll('canvas').length > 0
+    };
+
+    if (opts.include_elements) {
+        var maxEl = opts.max_elements || 80;
+        var seen = [];
+        var list = [];
+
+        var fileInputs = root.querySelectorAll('input[type=""file""]');
+        for (var f = 0; f < fileInputs.length && list.length < maxEl; f++) {
+            var fel = fileInputs[f];
+            seen.push(fel);
+            var fvis = isVisible(fel);
+            var fr = fel.getBoundingClientRect();
+            var fitem = {
+                index: list.length,
+                tag: 'input',
+                type: 'file',
+                selector: buildSelector(fel),
+                hidden: !fvis
+            };
+            if (fel.multiple) fitem.multiple = true;
+            if (fel.accept) fitem.accept = fel.accept;
+            if (fel.name) fitem.name = fel.name;
+            if (fel.id) fitem.id = fel.id;
+            if (fvis) fitem.rect = [Math.round(fr.left), Math.round(fr.top), Math.round(fr.width), Math.round(fr.height)];
+            list.push(fitem);
+        }
+
+        var query = 'input:not([type=""hidden""]):not([type=""file""]), textarea, select, button, a[href], [role=""button""], [role=""tab""], [role=""menuitem""], [role=""option""], [role=""checkbox""], [role=""radio""], [role=""switch""], .el-button, .el-select-dropdown__item, .el-dropdown-menu__item, .el-menu-item, .el-tabs__item, .el-checkbox, .el-radio';
+        var nodes = root.querySelectorAll(query);
+        for (var i = 0; i < nodes.length && list.length < maxEl; i++) {
+            var el = nodes[i];
+            if (seen.indexOf(el) >= 0) continue;
+            if (!isVisible(el)) continue;
+
+            var skipNested = false;
+            for (var s = 0; s < seen.length; s++) {
+                var prev = seen[s];
+                if (prev.contains && prev.contains(el)) {
+                    var pTag = prev.tagName.toLowerCase();
+                    if (pTag === 'button' || pTag === 'a' || prev.classList.contains('el-button') || prev.classList.contains('el-select-dropdown__item')) {
+                        skipNested = true;
+                        break;
+                    }
+                }
+            }
+            if (skipNested) continue;
+            seen.push(el);
+
+            var tag = el.tagName.toLowerCase();
+            var r = el.getBoundingClientRect();
+            var item = {
+                index: list.length,
+                tag: tag,
+                selector: buildSelector(el),
+                rect: [Math.round(r.left), Math.round(r.top), Math.round(r.width), Math.round(r.height)]
+            };
+
+            var typeAttr = (el.getAttribute('type') || '').toLowerCase();
+            if (typeAttr) item.type = typeAttr;
+            if (el.id) item.id = el.id;
+            if (el.name) item.name = el.name;
+            var ph = el.getAttribute('placeholder');
+            if (ph) item.placeholder = ph;
+            var aria = el.getAttribute('aria-label');
+            if (aria) item.aria_label = aria;
+
+            var txt = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+            if (txt) item.text = txt.length > 80 ? txt.slice(0, 80) + '...' : txt;
+
+            if (tag === 'input' || tag === 'textarea' || tag === 'select') {
+                var val = el.value || '';
+                if (typeAttr === 'password') {
+                    item.value = val ? ('***(' + val.length + ')') : '';
+                } else if (val) {
+                    item.value = val.length > 80 ? val.slice(0, 80) + '...' : val;
+                }
+                if (typeAttr === 'checkbox' || typeAttr === 'radio') {
+                    item.checked = !!el.checked;
+                }
+            }
+            if (el.disabled || el.getAttribute('aria-disabled') === 'true' || el.classList.contains('is-disabled')) {
+                item.disabled = true;
+            }
+            list.push(item);
+        }
+        out.elements = list;
+    }
+
+    if (opts.include_text) {
+        var maxLen = opts.max_text_len || 4000;
+        var termTxt = findXtermBufferText();
+        if (termTxt) {
+            out.terminal_text = termTxt.length > maxLen ? termTxt.slice(termTxt.length - maxLen) : termTxt;
+        }
+        var clipEl = document.querySelector('#guac-clipboard, #clipboard, textarea[class*=""clipboard""], textarea[id*=""clipboard""]');
+        if (clipEl) {
+            out.clipboard_box_selector = buildSelector(clipEl);
+            var cv = clipEl.value || '';
+            if (cv) out.clipboard_box_text = cv.length > maxLen ? cv.slice(0, maxLen) : cv;
+        }
+        var bodyEl = (root === document) ? document.body : root;
+        var rawText = bodyEl && bodyEl.innerText ? bodyEl.innerText.replace(/\r/g, '').replace(/\n{3,}/g, '\n\n').trim() : '';
+        out.text = rawText.length > maxLen ? rawText.slice(0, maxLen) : rawText;
+    }
+    return out;
+})";
+
+    private static Dictionary<string, object> EvalJsJson(CdpSession session, string expression, bool awaitPromise, int timeoutMs)
+    {
+        var p = new Dictionary<string, object>();
+        p["expression"] = expression;
+        p["returnByValue"] = true;
+        p["awaitPromise"] = awaitPromise;
+        var res = session.Call("Runtime.evaluate", p, timeoutMs);
+
+        if (res.ContainsKey("exceptionDetails") && res["exceptionDetails"] != null)
+        {
+            string exJson = CreateSerializer().Serialize(res["exceptionDetails"]);
+            throw new InvalidOperationException("JS evaluation exception: " + exJson);
+        }
+
+        var rObj = res.ContainsKey("result") ? res["result"] as Dictionary<string, object> : null;
+        if (rObj != null && rObj.ContainsKey("value"))
+        {
+            var dict = rObj["value"] as Dictionary<string, object>;
+            if (dict != null) return dict;
+            var wrapped = new Dictionary<string, object>();
+            wrapped["value"] = rObj["value"];
+            return wrapped;
+        }
+        return new Dictionary<string, object>();
+    }
+
+    public static Dictionary<string, object> InspectTarget(
+        int port,
+        string targetId,
+        string urlContains,
+        string titleContains,
+        string selector,
+        bool includeElements,
+        bool includeText,
+        int maxElements,
+        int maxTextLen)
+    {
+        var target = ResolveTarget(port, targetId, urlContains, titleContains, false);
+        var opts = new Dictionary<string, object>();
+        opts["selector"] = selector ?? "";
+        opts["include_elements"] = includeElements;
+        opts["include_text"] = includeText;
+        opts["max_elements"] = Math.Max(1, Math.Min(300, maxElements));
+        opts["max_text_len"] = Math.Max(100, Math.Min(50000, maxTextLen));
+
+        string expr = InspectJsBody + "(" + CreateSerializer().Serialize(opts) + ")";
+        using (var session = new CdpSession(target["webSocketDebuggerUrl"].ToString(), 5000))
+        {
+            var data = EvalJsJson(session, expr, false, 10000);
+            data["target"] = SanitizeTab(target);
+            return data;
+        }
+    }
+
+    private static void DispatchMouseClickAt(CdpSession session, double x, double y)
+    {
+        var move = new Dictionary<string, object>();
+        move["type"] = "mouseMoved";
+        move["x"] = x;
+        move["y"] = y;
+        session.Call("Input.dispatchMouseEvent", move, 3000);
+
+        var down = new Dictionary<string, object>();
+        down["type"] = "mousePressed";
+        down["x"] = x;
+        down["y"] = y;
+        down["button"] = "left";
+        down["clickCount"] = 1;
+        session.Call("Input.dispatchMouseEvent", down, 3000);
+
+        Thread.Sleep(20);
+
+        var up = new Dictionary<string, object>();
+        up["type"] = "mouseReleased";
+        up["x"] = x;
+        up["y"] = y;
+        up["button"] = "left";
+        up["clickCount"] = 1;
+        session.Call("Input.dispatchMouseEvent", up, 3000);
+    }
+
+    private static void DispatchSingleChar(CdpSession session, char ch)
+    {
+        if (ch == '\r') return;
+        if (ch == '\n')
+        {
+            DispatchNamedKey(session, "Enter");
+            return;
+        }
+
+        KeySpec spec;
+        if (AsciiKeyMap.TryGetValue(ch, out spec))
+        {
+            int mods = spec.Shift ? 8 : 0;
+            var down = new Dictionary<string, object>();
+            down["type"] = "keyDown";
+            down["key"] = spec.Key;
+            down["code"] = spec.Code;
+            down["windowsVirtualKeyCode"] = spec.Vk;
+            down["nativeVirtualKeyCode"] = spec.Vk;
+            down["modifiers"] = mods;
+            down["text"] = ch.ToString();
+            down["unmodifiedText"] = ch.ToString();
+            session.Call("Input.dispatchKeyEvent", down, 3000);
+
+            var up = new Dictionary<string, object>();
+            up["type"] = "keyUp";
+            up["key"] = spec.Key;
+            up["code"] = spec.Code;
+            up["windowsVirtualKeyCode"] = spec.Vk;
+            up["nativeVirtualKeyCode"] = spec.Vk;
+            up["modifiers"] = mods;
+            session.Call("Input.dispatchKeyEvent", up, 3000);
+        }
+        else
+        {
+            var ins = new Dictionary<string, object>();
+            ins["text"] = ch.ToString();
+            session.Call("Input.insertText", ins, 3000);
+        }
+    }
+
+    private static void DispatchNamedKey(CdpSession session, string rawCombo)
+    {
+        if (string.IsNullOrWhiteSpace(rawCombo))
+            throw new ArgumentException("Key name must not be empty");
+
+        string[] parts = rawCombo.Split(new char[] { '+' }, StringSplitOptions.RemoveEmptyEntries);
+        int modifiers = 0;
+        string mainToken = parts[parts.Length - 1].Trim();
+
+        for (int i = 0; i < parts.Length - 1; i++)
+        {
+            string mod = parts[i].Trim().ToLowerInvariant();
+            if (mod == "alt") modifiers |= 1;
+            else if (mod == "ctrl" || mod == "control") modifiers |= 2;
+            else if (mod == "meta" || mod == "cmd" || mod == "win") modifiers |= 4;
+            else if (mod == "shift") modifiers |= 8;
+        }
+
+        string key = mainToken;
+        string code = "";
+        int vk = 0;
+        string text = "";
+
+        string low = mainToken.ToLowerInvariant();
+        if (low == "enter" || low == "return") { key = "Enter"; code = "Enter"; vk = 0x0D; text = "\r"; }
+        else if (low == "tab") { key = "Tab"; code = "Tab"; vk = 0x09; }
+        else if (low == "esc" || low == "escape") { key = "Escape"; code = "Escape"; vk = 0x1B; }
+        else if (low == "backspace") { key = "Backspace"; code = "Backspace"; vk = 0x08; }
+        else if (low == "delete" || low == "del") { key = "Delete"; code = "Delete"; vk = 0x2E; }
+        else if (low == "space") { key = " "; code = "Space"; vk = 0x20; text = " "; }
+        else if (low == "arrowup" || low == "up") { key = "ArrowUp"; code = "ArrowUp"; vk = 0x26; }
+        else if (low == "arrowdown" || low == "down") { key = "ArrowDown"; code = "ArrowDown"; vk = 0x28; }
+        else if (low == "arrowleft" || low == "left") { key = "ArrowLeft"; code = "ArrowLeft"; vk = 0x25; }
+        else if (low == "arrowright" || low == "right") { key = "ArrowRight"; code = "ArrowRight"; vk = 0x27; }
+        else if (low == "home") { key = "Home"; code = "Home"; vk = 0x24; }
+        else if (low == "end") { key = "End"; code = "End"; vk = 0x23; }
+        else if (low == "pageup" || low == "pgup") { key = "PageUp"; code = "PageUp"; vk = 0x21; }
+        else if (low == "pagedown" || low == "pgdn") { key = "PageDown"; code = "PageDown"; vk = 0x22; }
+        else if (mainToken.Length == 1 && AsciiKeyMap.ContainsKey(mainToken[0]))
+        {
+            KeySpec ks = AsciiKeyMap[mainToken[0]];
+            key = ks.Key;
+            code = ks.Code;
+            vk = ks.Vk;
+            if (ks.Shift) modifiers |= 8;
+            if ((modifiers & 7) == 0) text = mainToken;
+        }
+        else if (low.StartsWith("f") && low.Length <= 3)
+        {
+            int fn;
+            if (int.TryParse(low.Substring(1), out fn) && fn >= 1 && fn <= 12)
+            {
+                key = "F" + fn.ToString();
+                code = key;
+                vk = 0x6F + fn;
+            }
+        }
+
+        if (vk == 0)
+            throw new ArgumentException("Unsupported CDP key: " + rawCombo);
+
+        bool hasControlMod = (modifiers & 7) != 0;
+        var down = new Dictionary<string, object>();
+        down["type"] = (hasControlMod || string.IsNullOrEmpty(text)) ? "rawKeyDown" : "keyDown";
+        down["key"] = key;
+        down["code"] = code;
+        down["windowsVirtualKeyCode"] = vk;
+        down["nativeVirtualKeyCode"] = vk;
+        down["modifiers"] = modifiers;
+        if (!hasControlMod && !string.IsNullOrEmpty(text))
+        {
+            down["text"] = text;
+            down["unmodifiedText"] = text;
+        }
+        session.Call("Input.dispatchKeyEvent", down, 3000);
+
+        var up = new Dictionary<string, object>();
+        up["type"] = "keyUp";
+        up["key"] = key;
+        up["code"] = code;
+        up["windowsVirtualKeyCode"] = vk;
+        up["nativeVirtualKeyCode"] = vk;
+        up["modifiers"] = modifiers;
+        session.Call("Input.dispatchKeyEvent", up, 3000);
+    }
+
+    private const string DomActionJsBody = @"
+(function(act) {
+    function isVisible(el) {
+        if (!el || !el.getBoundingClientRect) return false;
+        var st = window.getComputedStyle(el);
+        if (!st || st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity) === 0) return false;
+        var r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0;
+    }
+    function setNativeValue(el, val) {
+        var proto = (el.tagName.toLowerCase() === 'textarea')
+            ? window.HTMLTextAreaElement.prototype
+            : window.HTMLInputElement.prototype;
+        var desc = Object.getOwnPropertyDescriptor(proto, 'value');
+        if (desc && desc.set) {
+            desc.set.call(el, val);
+        } else {
+            el.value = val;
+        }
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+    }
+
+    if (act.mode === 'fill') {
+        var el = null;
+        if (act.selector) {
+            var all = document.querySelectorAll(act.selector);
+            for (var i = 0; i < all.length; i++) {
+                if (isVisible(all[i])) { el = all[i]; break; }
+            }
+            if (!el && all.length > 0) el = all[0];
+        } else {
+            var inputs = document.querySelectorAll('input:not([type=""hidden""]):not([type=""file""]), textarea');
+            for (var j = 0; j < inputs.length; j++) {
+                var cand = inputs[j];
+                if (!isVisible(cand)) continue;
+                var ph = cand.getAttribute('placeholder') || '';
+                var nm = cand.name || '';
+                var ar = cand.getAttribute('aria-label') || '';
+                if (act.placeholder && ph.indexOf(act.placeholder) >= 0) { el = cand; break; }
+                if (act.name && nm === act.name) { el = cand; break; }
+                if (act.placeholder && ar.indexOf(act.placeholder) >= 0) { el = cand; break; }
+            }
+        }
+        if (!el) return { ok: false, error: 'Fill target input not found' };
+        el.scrollIntoView({ block: 'center', inline: 'center' });
+        el.focus();
+        setNativeValue(el, act.text || '');
+        return { ok: true, tag: el.tagName.toLowerCase() };
+    }
+
+    if (act.mode === 'click') {
+        var matches = [];
+        var idx = act.index || 0;
+        if (act.selector) {
+            var nodes = document.querySelectorAll(act.selector);
+            for (var k = 0; k < nodes.length; k++) {
+                if (!isVisible(nodes[k])) continue;
+                var nt = (nodes[k].innerText || nodes[k].textContent || '').replace(/\s+/g, ' ').trim();
+                if (act.text && nt !== act.text) continue;
+                if (act.text_contains && nt.indexOf(act.text_contains) < 0) continue;
+                matches.push(nodes[k]);
+            }
+        } else {
+            var q = act.tag ? act.tag : 'button, a, [role=""button""], [role=""option""], [role=""menuitem""], [role=""tab""], .el-button, .el-select-dropdown__item, .el-dropdown-menu__item, .el-menu-item, .el-tabs__item, .el-radio, .el-checkbox, label, li, span, div';
+            var cands = document.querySelectorAll(q);
+            var prelim = [];
+            for (var m = 0; m < cands.length; m++) {
+                var ce = cands[m];
+                if (!isVisible(ce)) continue;
+                var ct = (ce.innerText || ce.textContent || ce.value || '').replace(/\s+/g, ' ').trim();
+                if (!ct) continue;
+                if (act.text && ct === act.text) prelim.push(ce);
+                else if (!act.text && act.text_contains && ct.indexOf(act.text_contains) >= 0) prelim.push(ce);
+            }
+            for (var p = 0; p < prelim.length; p++) {
+                var hasDesc = false;
+                for (var q2 = 0; q2 < prelim.length; q2++) {
+                    if (p !== q2 && prelim[p].contains(prelim[q2])) {
+                        var pTag = prelim[p].tagName.toLowerCase();
+                        if (pTag !== 'button' && pTag !== 'a' && !prelim[p].classList.contains('el-button') && !prelim[p].classList.contains('el-select-dropdown__item')) {
+                            hasDesc = true;
+                            break;
+                        }
+                    }
+                }
+                if (!hasDesc) matches.push(prelim[p]);
+            }
+        }
+        if (matches.length <= idx) {
+            return { ok: false, error: 'Click target not found (matched=' + matches.length + ', index=' + idx + ')' };
+        }
+        var target = matches[idx];
+        target.scrollIntoView({ block: 'center', inline: 'center' });
+        var r = target.getBoundingClientRect();
+        var cx = r.left + r.width / 2.0;
+        var cy = r.top + r.height / 2.0;
+        if (!act.native_mouse) {
+            target.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, clientX: cx, clientY: cy }));
+            target.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true, clientX: cx, clientY: cy }));
+            if (typeof target.click === 'function') target.click();
+            else target.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, clientX: cx, clientY: cy }));
+        }
+        var label = (target.innerText || target.textContent || '').replace(/\s+/g, ' ').trim();
+        return {
+            ok: true,
+            tag: target.tagName.toLowerCase(),
+            text: label.length > 60 ? label.slice(0, 60) : label,
+            x: Math.round(cx),
+            y: Math.round(cy)
+        };
+    }
+
+    if (act.mode === 'select') {
+        var sel = document.querySelector(act.selector);
+        if (!sel || sel.tagName.toLowerCase() !== 'select') {
+            return { ok: false, error: 'Native <select> not found for selector: ' + act.selector };
+        }
+        var chosen = false;
+        for (var o = 0; o < sel.options.length; o++) {
+            var opt = sel.options[o];
+            var ot = (opt.text || '').trim();
+            if ((act.value && opt.value === act.value) || (act.text && ot === act.text) || (act.text_contains && ot.indexOf(act.text_contains) >= 0)) {
+                sel.selectedIndex = o;
+                opt.selected = true;
+                chosen = true;
+                break;
+            }
+        }
+        if (!chosen) return { ok: false, error: 'Option not found in <select>' };
+        sel.dispatchEvent(new Event('input', { bubbles: true }));
+        sel.dispatchEvent(new Event('change', { bubbles: true }));
+        return { ok: true, value: sel.value };
+    }
+
+    if (act.mode === 'focus') {
+        var fel = document.querySelector(act.selector);
+        if (!fel) return { ok: false, error: 'Focus selector not found: ' + act.selector };
+        fel.scrollIntoView({ block: 'center', inline: 'center' });
+        if (typeof fel.focus === 'function') fel.focus();
+        var fr = fel.getBoundingClientRect();
+        return { ok: true, x: Math.round(fr.left + fr.width / 2.0), y: Math.round(fr.top + fr.height / 2.0) };
+    }
+
+    if (act.mode === 'check_wait') {
+        if (act.selector) {
+            var wNodes = document.querySelectorAll(act.selector);
+            for (var w = 0; w < wNodes.length; w++) {
+                if (isVisible(wNodes[w]) || (wNodes[w].tagName.toLowerCase() === 'input' && wNodes[w].type === 'file')) {
+                    return { matched: true };
+                }
+            }
+            return { matched: false };
+        }
+        if (act.text_contains) {
+            var bt = document.body && document.body.innerText ? document.body.innerText : '';
+            return { matched: bt.indexOf(act.text_contains) >= 0 };
+        }
+        return { matched: true };
+    }
+
+    return { ok: false, error: 'Unknown DOM helper mode' };
+})";
+
+    private static string GetStr(Dictionary<string, object> d, string key, string fallback)
+    {
+        if (d != null && d.ContainsKey(key) && d[key] != null)
+            return d[key].ToString();
+        return fallback;
+    }
+
+    private static int GetInt(Dictionary<string, object> d, string key, int fallback)
+    {
+        if (d != null && d.ContainsKey(key) && d[key] != null)
+            return Convert.ToInt32(d[key]);
+        return fallback;
+    }
+
+    private static bool GetBool(Dictionary<string, object> d, string key, bool fallback)
+    {
+        if (d != null && d.ContainsKey(key) && d[key] != null)
+            return Convert.ToBoolean(d[key]);
+        return fallback;
+    }
+
+    public static Dictionary<string, object> ExecuteActions(
+        int port,
+        string targetId,
+        string urlContains,
+        string titleContains,
+        List<Dictionary<string, object>> actions,
+        bool inspectAfter,
+        int maxElements,
+        int maxTextLen)
+    {
+        if (actions == null || actions.Count == 0)
+            throw new ArgumentException("actions list must not be empty");
+
+        var target = ResolveTarget(port, targetId, urlContains, titleContains, false);
+        JavaScriptSerializer ser = CreateSerializer();
+        var stepResults = new List<Dictionary<string, object>>();
+
+        using (var session = new CdpSession(target["webSocketDebuggerUrl"].ToString(), 5000))
+        {
+            for (int i = 0; i < actions.Count; i++)
+            {
+                var act = actions[i];
+                string actType = GetStr(act, "type", "").Trim().ToLowerInvariant();
+                var stepInfo = new Dictionary<string, object>();
+                stepInfo["index"] = i;
+                stepInfo["type"] = actType;
+
+                if (actType == "fill")
+                {
+                    var jsArg = new Dictionary<string, object>();
+                    jsArg["mode"] = "fill";
+                    jsArg["selector"] = GetStr(act, "selector", "");
+                    jsArg["placeholder"] = GetStr(act, "placeholder", "");
+                    jsArg["name"] = GetStr(act, "name", "");
+                    jsArg["text"] = GetStr(act, "text", "");
+                    var r = EvalJsJson(session, DomActionJsBody + "(" + ser.Serialize(jsArg) + ")", false, 8000);
+                    bool ok = GetBool(r, "ok", false);
+                    stepInfo["ok"] = ok;
+                    if (!ok) throw new InvalidOperationException("Step " + i.ToString() + " (fill) failed: " + GetStr(r, "error", "unknown"));
+                    if (GetBool(act, "press_enter", false))
+                    {
+                        Thread.Sleep(40);
+                        DispatchNamedKey(session, "Enter");
+                    }
+                }
+                else if (actType == "click")
+                {
+                    bool nativeMouse = GetBool(act, "native_mouse", false);
+                    var jsArg = new Dictionary<string, object>();
+                    jsArg["mode"] = "click";
+                    jsArg["selector"] = GetStr(act, "selector", "");
+                    jsArg["text"] = GetStr(act, "text", "");
+                    jsArg["text_contains"] = GetStr(act, "text_contains", "");
+                    jsArg["tag"] = GetStr(act, "tag", "");
+                    jsArg["index"] = GetInt(act, "index", 0);
+                    jsArg["native_mouse"] = nativeMouse;
+                    var r = EvalJsJson(session, DomActionJsBody + "(" + ser.Serialize(jsArg) + ")", false, 8000);
+                    bool ok = GetBool(r, "ok", false);
+                    if (!ok) throw new InvalidOperationException("Step " + i.ToString() + " (click) failed: " + GetStr(r, "error", "unknown"));
+                    if (nativeMouse)
+                    {
+                        DispatchMouseClickAt(session, Convert.ToDouble(r["x"]), Convert.ToDouble(r["y"]));
+                    }
+                    stepInfo["ok"] = true;
+                    stepInfo["tag"] = GetStr(r, "tag", "");
+                    stepInfo["text"] = GetStr(r, "text", "");
+                    stepInfo["x"] = GetInt(r, "x", 0);
+                    stepInfo["y"] = GetInt(r, "y", 0);
+                }
+                else if (actType == "select")
+                {
+                    var jsArg = new Dictionary<string, object>();
+                    jsArg["mode"] = "select";
+                    jsArg["selector"] = GetStr(act, "selector", "");
+                    jsArg["value"] = GetStr(act, "value", "");
+                    jsArg["text"] = GetStr(act, "text", "");
+                    jsArg["text_contains"] = GetStr(act, "text_contains", "");
+                    var r = EvalJsJson(session, DomActionJsBody + "(" + ser.Serialize(jsArg) + ")", false, 8000);
+                    bool ok = GetBool(r, "ok", false);
+                    if (!ok) throw new InvalidOperationException("Step " + i.ToString() + " (select) failed: " + GetStr(r, "error", "unknown"));
+                    stepInfo["ok"] = true;
+                    stepInfo["value"] = GetStr(r, "value", "");
+                }
+                else if (actType == "type")
+                {
+                    string sel = GetStr(act, "selector", "");
+                    if (!string.IsNullOrWhiteSpace(sel))
+                    {
+                        var fArg = new Dictionary<string, object>();
+                        fArg["mode"] = "focus";
+                        fArg["selector"] = sel;
+                        var fr = EvalJsJson(session, DomActionJsBody + "(" + ser.Serialize(fArg) + ")", false, 5000);
+                        if (!GetBool(fr, "ok", false))
+                            throw new InvalidOperationException("Step " + i.ToString() + " (type) focus failed: " + GetStr(fr, "error", "unknown"));
+                        if (GetBool(act, "click_focus", false))
+                            DispatchMouseClickAt(session, Convert.ToDouble(fr["x"]), Convert.ToDouble(fr["y"]));
+                        Thread.Sleep(30);
+                    }
+
+                    string txt = GetStr(act, "text", "");
+                    int delayMs = Math.Max(0, Math.Min(200, GetInt(act, "delay_ms", 6)));
+                    foreach (char ch in txt)
+                    {
+                        DispatchSingleChar(session, ch);
+                        if (delayMs > 0) Thread.Sleep(delayMs);
+                    }
+                    if (GetBool(act, "press_enter", false))
+                    {
+                        Thread.Sleep(30);
+                        DispatchNamedKey(session, "Enter");
+                    }
+                    stepInfo["ok"] = true;
+                    stepInfo["chars"] = txt.Length;
+                }
+                else if (actType == "key")
+                {
+                    string keyName = GetStr(act, "key", "");
+                    DispatchNamedKey(session, keyName);
+                    stepInfo["ok"] = true;
+                    stepInfo["key"] = keyName;
+                }
+                else if (actType == "wait")
+                {
+                    string wSel = GetStr(act, "selector", "");
+                    string wTxt = GetStr(act, "text_contains", "");
+                    if (string.IsNullOrWhiteSpace(wSel) && string.IsNullOrWhiteSpace(wTxt))
+                    {
+                        int ms = Math.Max(0, Math.Min(30000, GetInt(act, "ms", 500)));
+                        Thread.Sleep(ms);
+                        stepInfo["ok"] = true;
+                        stepInfo["slept_ms"] = ms;
+                    }
+                    else
+                    {
+                        int tMs = Math.Max(200, Math.Min(30000, GetInt(act, "timeout_ms", 5000)));
+                        Stopwatch sw = Stopwatch.StartNew();
+                        bool matched = false;
+                        var wArg = new Dictionary<string, object>();
+                        wArg["mode"] = "check_wait";
+                        wArg["selector"] = wSel;
+                        wArg["text_contains"] = wTxt;
+                        string wExpr = DomActionJsBody + "(" + ser.Serialize(wArg) + ")";
+
+                        while (sw.ElapsedMilliseconds < tMs)
+                        {
+                            var wr = EvalJsJson(session, wExpr, false, 4000);
+                            if (GetBool(wr, "matched", false))
+                            {
+                                matched = true;
+                                break;
+                            }
+                            Thread.Sleep(150);
+                        }
+                        if (!matched && GetBool(act, "required", true))
+                        {
+                            throw new TimeoutException("Step " + i.ToString() + " (wait) timed out after " + tMs.ToString() + "ms");
+                        }
+                        stepInfo["ok"] = matched;
+                        stepInfo["matched"] = matched;
+                        stepInfo["elapsed_ms"] = sw.ElapsedMilliseconds;
+                    }
+                }
+                else if (actType == "eval")
+                {
+                    string expr = GetStr(act, "expression", "");
+                    bool awaitP = GetBool(act, "await_promise", true);
+                    var p = new Dictionary<string, object>();
+                    p["expression"] = expr;
+                    p["returnByValue"] = true;
+                    p["awaitPromise"] = awaitP;
+                    var res = session.Call("Runtime.evaluate", p, 15000);
+                    if (res.ContainsKey("exceptionDetails") && res["exceptionDetails"] != null)
+                    {
+                        throw new InvalidOperationException("Step " + i.ToString() + " (eval) exception: " + ser.Serialize(res["exceptionDetails"]));
+                    }
+                    var rObj = res.ContainsKey("result") ? res["result"] as Dictionary<string, object> : null;
+                    stepInfo["ok"] = true;
+                    stepInfo["value"] = (rObj != null && rObj.ContainsKey("value")) ? rObj["value"] : null;
+                }
+                else
+                {
+                    throw new ArgumentException("Unsupported CDP action type: " + actType);
+                }
+
+                stepResults.Add(stepInfo);
+            }
+        }
+
+        var finalTabs = ListPageTargets(port);
+        Dictionary<string, object> refreshedTarget = null;
+        foreach (var ft in finalTabs)
+        {
+            if (string.Equals(ft["id"].ToString(), target["id"].ToString(), StringComparison.OrdinalIgnoreCase))
+            {
+                refreshedTarget = ft;
+                break;
+            }
+        }
+
+        var outData = new Dictionary<string, object>();
+        outData["ok"] = true;
+        outData["executed"] = stepResults.Count;
+        outData["results"] = stepResults;
+        outData["target"] = SanitizeTab(refreshedTarget != null ? refreshedTarget : target);
+        outData["tabs"] = SanitizeTabs(finalTabs);
+
+        if (inspectAfter && refreshedTarget != null)
+        {
+            outData["inspect"] = InspectTarget(port, refreshedTarget["id"].ToString(), "", "", "", true, true, maxElements, maxTextLen);
+        }
+        return outData;
+    }
+
+    public static Dictionary<string, object> SetFileInputFiles(
+        int port,
+        string targetId,
+        string urlContains,
+        string titleContains,
+        string selector,
+        int index,
+        string[] paths)
+    {
+        if (paths == null || paths.Length == 0)
+            throw new ArgumentException("paths must not be empty");
+
+        var resolved = new List<string>();
+        foreach (string raw in paths)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) continue;
+            string full = Path.GetFullPath(raw.Trim());
+            if (!File.Exists(full))
+                throw new FileNotFoundException("VM file not found for upload injection: " + full);
+            resolved.Add(full);
+        }
+        if (resolved.Count == 0)
+            throw new ArgumentException("No valid VM file paths provided");
+
+        var target = ResolveTarget(port, targetId, urlContains, titleContains, false);
+        JavaScriptSerializer ser = CreateSerializer();
+
+        var findOpts = new Dictionary<string, object>();
+        findOpts["selector"] = selector ?? "";
+        findOpts["index"] = Math.Max(0, index);
+
+        string findJs = @"
+(function(opts) {
+    function collectFileInputs(root, acc) {
+        var nodes = root.querySelectorAll(opts.selector ? opts.selector : 'input[type=""file""]');
+        for (var i = 0; i < nodes.length; i++) acc.push(nodes[i]);
+        var all = root.querySelectorAll('*');
+        for (var j = 0; j < all.length; j++) {
+            if (all[j].shadowRoot) collectFileInputs(all[j].shadowRoot, acc);
+        }
+    }
+    var list = [];
+    collectFileInputs(document, list);
+    if (list.length <= opts.index) return null;
+    return list[opts.index];
+})(" + ser.Serialize(findOpts) + ")";
+
+        using (var session = new CdpSession(target["webSocketDebuggerUrl"].ToString(), 5000))
+        {
+            session.Call("DOM.enable", null, 5000);
+
+            var evalParams = new Dictionary<string, object>();
+            evalParams["expression"] = findJs;
+            evalParams["returnByValue"] = false;
+            var evalRes = session.Call("Runtime.evaluate", evalParams, 5000);
+
+            var rObj = evalRes.ContainsKey("result") ? evalRes["result"] as Dictionary<string, object> : null;
+            string objectId = (rObj != null && rObj.ContainsKey("objectId") && rObj["objectId"] != null)
+                ? rObj["objectId"].ToString()
+                : "";
+
+            if (string.IsNullOrEmpty(objectId))
+                throw new InvalidOperationException("No matching <input type='file'> found on page (selector='" + (selector ?? "input[type=\"file\"]") + "', index=" + index.ToString() + ")");
+
+            try
+            {
+                var setParams = new Dictionary<string, object>();
+                setParams["files"] = resolved.ToArray();
+                setParams["objectId"] = objectId;
+                session.Call("DOM.setFileInputFiles", setParams, 15000);
+
+                var verifyParams = new Dictionary<string, object>();
+                verifyParams["objectId"] = objectId;
+                verifyParams["functionDeclaration"] = "function() { var names = []; if (this.files) { for (var i = 0; i < this.files.length; i++) names.push(this.files[i].name); } return { count: names.length, names: names }; }";
+                verifyParams["returnByValue"] = true;
+                var verifyRes = session.Call("Runtime.callFunctionOn", verifyParams, 5000);
+                var vrObj = verifyRes.ContainsKey("result") ? verifyRes["result"] as Dictionary<string, object> : null;
+                var vrVal = (vrObj != null && vrObj.ContainsKey("value")) ? vrObj["value"] as Dictionary<string, object> : null;
+
+                var outRes = new Dictionary<string, object>();
+                outRes["ok"] = true;
+                outRes["count"] = resolved.Count;
+                outRes["paths"] = resolved.ToArray();
+                outRes["bound_count"] = vrVal != null && vrVal.ContainsKey("count") ? vrVal["count"] : resolved.Count;
+                outRes["bound_names"] = vrVal != null && vrVal.ContainsKey("names") ? vrVal["names"] : null;
+                outRes["target"] = SanitizeTab(target);
+                return outRes;
+            }
+            finally
+            {
+                try
+                {
+                    var rel = new Dictionary<string, object>();
+                    rel["objectId"] = objectId;
+                    session.Call("Runtime.releaseObject", rel, 2000);
+                }
+                catch { }
+            }
+        }
+    }
+}
+'@
+
+Add-Type -TypeDefinition ($csharpCode + "`r`n" + $cdpCsharpCode) -ReferencedAssemblies System.dll, System.Drawing, System.Windows.Forms, System.Core, System.Web.Extensions
 
 function Send-JsonResponse {
     param($Response, $Data, [int]$StatusCode = 200)
     $Response.StatusCode = $StatusCode
     $Response.ContentType = "application/json; charset=utf-8"
-    $json = $Data | ConvertTo-Json -Depth 8 -Compress
+    $json = $Data | ConvertTo-Json -Depth 12 -Compress
     $bytes = [System.Text.Encoding]::UTF8.GetBytes($json)
     $Response.ContentLength64 = $bytes.Length
     $Response.OutputStream.Write($bytes, 0, $bytes.Length)
@@ -864,7 +2450,8 @@ try {
             if ($method -eq "GET" -and $path -eq "/health") {
                 $info = [NativeOps]::GetForegroundInfo()
                 $info["status"] = "ok"
-                $info["worker_version"] = "0.2.0"
+                $info["worker_version"] = "0.3.0"
+                $info["cdp_supported"] = $true
                 Send-JsonResponse -Response $res -Data $info
             }
             elseif ($method -eq "GET" -and $path -eq "/screenshot") {
@@ -1232,6 +2819,78 @@ try {
                         content = $content
                     }
                 }
+            }
+            elseif ($method -eq "POST" -and $path -eq "/cdp/launch") {
+                $b = Read-JsonBody $req
+                $cdpPort = if ($null -ne $b.cdp_port) { [int]$b.cdp_port } else { 9222 }
+                $url = if ($b.url) { [string]$b.url } else { "" }
+                $newTab = if ($null -ne $b.new_tab) { [bool]$b.new_tab } else { $false }
+                $userDataDir = if ($b.user_data_dir) { [string]$b.user_data_dir } else { "C:\cua_chrome_profile" }
+                $browserPath = if ($b.browser_path) { [string]$b.browser_path } else { "" }
+                $waitMs = if ($null -ne $b.wait_ms) { [int]$b.wait_ms } else { 2500 }
+                $launchRes = [CdpOps]::LaunchBrowser($cdpPort, $url, $newTab, $userDataDir, $browserPath, $waitMs)
+                Send-JsonResponse -Response $res -Data $launchRes
+            }
+            elseif ($method -eq "POST" -and $path -eq "/cdp/tabs") {
+                $b = Read-JsonBody $req
+                $cdpPort = if ($null -ne $b.cdp_port) { [int]$b.cdp_port } else { 9222 }
+                $action = if ($b.action) { [string]$b.action } else { "list" }
+                $targetId = if ($b.target_id) { [string]$b.target_id } else { "" }
+                $urlContains = if ($b.url_contains) { [string]$b.url_contains } else { "" }
+                $titleContains = if ($b.title_contains) { [string]$b.title_contains } else { "" }
+                $url = if ($b.url) { [string]$b.url } else { "" }
+                $waitMs = if ($null -ne $b.wait_ms) { [int]$b.wait_ms } else { 2000 }
+                $tabsRes = [CdpOps]::ManageTabs($cdpPort, $action, $targetId, $urlContains, $titleContains, $url, $waitMs)
+                Send-JsonResponse -Response $res -Data $tabsRes
+            }
+            elseif ($method -eq "POST" -and $path -eq "/cdp/inspect") {
+                $b = Read-JsonBody $req
+                $cdpPort = if ($null -ne $b.cdp_port) { [int]$b.cdp_port } else { 9222 }
+                $targetId = if ($b.target_id) { [string]$b.target_id } else { "" }
+                $urlContains = if ($b.url_contains) { [string]$b.url_contains } else { "" }
+                $titleContains = if ($b.title_contains) { [string]$b.title_contains } else { "" }
+                $selector = if ($b.selector) { [string]$b.selector } else { "" }
+                $incEl = if ($null -ne $b.include_elements) { [bool]$b.include_elements } else { $true }
+                $incTxt = if ($null -ne $b.include_text) { [bool]$b.include_text } else { $true }
+                $maxEl = if ($null -ne $b.max_elements) { [int]$b.max_elements } else { 80 }
+                $maxTxt = if ($null -ne $b.max_text_len) { [int]$b.max_text_len } else { 4000 }
+                $inspRes = [CdpOps]::InspectTarget($cdpPort, $targetId, $urlContains, $titleContains, $selector, $incEl, $incTxt, $maxEl, $maxTxt)
+                Send-JsonResponse -Response $res -Data $inspRes
+            }
+            elseif ($method -eq "POST" -and $path -eq "/cdp/act") {
+                $b = Read-JsonBody $req
+                $cdpPort = if ($null -ne $b.cdp_port) { [int]$b.cdp_port } else { 9222 }
+                $targetId = if ($b.target_id) { [string]$b.target_id } else { "" }
+                $urlContains = if ($b.url_contains) { [string]$b.url_contains } else { "" }
+                $titleContains = if ($b.title_contains) { [string]$b.title_contains } else { "" }
+                $inspectAfter = if ($null -ne $b.inspect_after) { [bool]$b.inspect_after } else { $false }
+                $maxEl = if ($null -ne $b.max_elements) { [int]$b.max_elements } else { 80 }
+                $maxTxt = if ($null -ne $b.max_text_len) { [int]$b.max_text_len } else { 4000 }
+
+                $actList = New-Object 'System.Collections.Generic.List[System.Collections.Generic.Dictionary[string,object]]'
+                foreach ($item in @($b.actions)) {
+                    if ($null -eq $item) { continue }
+                    $d = New-Object 'System.Collections.Generic.Dictionary[string,object]'
+                    foreach ($prop in $item.PSObject.Properties) {
+                        $d[$prop.Name] = $prop.Value
+                    }
+                    $actList.Add($d)
+                }
+
+                $actRes = [CdpOps]::ExecuteActions($cdpPort, $targetId, $urlContains, $titleContains, $actList, $inspectAfter, $maxEl, $maxTxt)
+                Send-JsonResponse -Response $res -Data $actRes
+            }
+            elseif ($method -eq "POST" -and $path -eq "/cdp/files") {
+                $b = Read-JsonBody $req
+                $cdpPort = if ($null -ne $b.cdp_port) { [int]$b.cdp_port } else { 9222 }
+                $targetId = if ($b.target_id) { [string]$b.target_id } else { "" }
+                $urlContains = if ($b.url_contains) { [string]$b.url_contains } else { "" }
+                $titleContains = if ($b.title_contains) { [string]$b.title_contains } else { "" }
+                $selector = if ($b.selector) { [string]$b.selector } else { "" }
+                $index = if ($null -ne $b.index) { [int]$b.index } else { 0 }
+                [string[]]$paths = @($b.paths | ForEach-Object { [string]$_ })
+                $filesRes = [CdpOps]::SetFileInputFiles($cdpPort, $targetId, $urlContains, $titleContains, $selector, $index, $paths)
+                Send-JsonResponse -Response $res -Data $filesRes
             }
             else {
                 Send-JsonResponse -Response $res -StatusCode 404 -Data @{ error = "Not Found: $method $path" }
