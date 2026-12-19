@@ -13,7 +13,13 @@ import httpx
 from mcp.server.mcpserver import MCPServer
 from mcp.types import ImageContent, TextContent
 
-from .ocr_engine import locate_text_target, match_wait_condition, recognize_screenshot_data
+from .ocr_engine import (
+    configure_ocr,
+    get_ocr_runtime_info,
+    locate_text_target,
+    match_wait_condition,
+    recognize_screenshot_data,
+)
 from .safety import check_command_safety, check_vm_file_path
 from .serial_tools import list_serial_ports, send_serial_command
 from .vm_manager import VMManager
@@ -92,9 +98,18 @@ def _load_config() -> dict[str, Any]:
     return json.loads(cfg_path.read_text(encoding="utf-8"))
 
 
+def _apply_ocr_config(cfg: dict[str, Any]) -> None:
+    configure_ocr(
+        device=str(cfg.get("ocr_device", "auto")),
+        device_id=int(cfg.get("ocr_device_id", 0)),
+        model_size=str(cfg.get("ocr_model_size", "small")),
+    )
+
+
 try:
     CONFIG: dict[str, Any] = _load_config()
     VM: VMManager | None = VMManager(vmrun_path=CONFIG["vmrun_path"], vmx_path=CONFIG["vmx_path"])
+    _apply_ocr_config(CONFIG)
 except FileNotFoundError:
     CONFIG = {}
     VM = None
@@ -107,6 +122,7 @@ def _require_vm() -> VMManager:
     if VM is None:
         CONFIG = _load_config()
         VM = VMManager(vmrun_path=CONFIG["vmrun_path"], vmx_path=CONFIG["vmx_path"])
+        _apply_ocr_config(CONFIG)
     return VM
 
 
@@ -223,6 +239,8 @@ def _format_screenshot_output(
     if ocr and "image_base64" in data:
         ocr_res = recognize_screenshot_data(data)
         meta["ocr_text"] = ocr_res["ocr_text"]
+        if ocr_res.get("ocr_provider"):
+            meta["ocr_provider"] = ocr_res["ocr_provider"]
         if ocr_boxes:
             meta["ocr_lines"] = ocr_res["ocr_lines"]
 
@@ -321,6 +339,7 @@ def vm_status() -> dict[str, Any]:
         if local_sha and remote_sha:
             result["local_worker_sha256"] = local_sha
             result["worker_drift"] = remote_sha != local_sha
+    result["ocr_runtime"] = get_ocr_runtime_info()
     return result
 
 

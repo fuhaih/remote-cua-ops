@@ -1,4 +1,4 @@
-"""Host-side offline OCR engine (RapidOCR ONNX) with terminal dark-theme enhancement and screen coordinate mapping."""
+"""Host-side offline OCR engine (RapidOCR ONNX) with DirectML/CUDA GPU acceleration, terminal dark-theme enhancement, and screen coordinate mapping."""
 
 from __future__ import annotations
 
@@ -6,6 +6,8 @@ import base64
 import contextlib
 import io
 import logging
+import os
+import platform
 import re
 import sys
 import threading
@@ -16,34 +18,209 @@ from PIL import Image, ImageOps, ImageStat
 
 OcrCallable = Callable[[np.ndarray], Any]
 
+SUPPORTED_OCR_DEVICES = {"auto", "dml", "cuda", "cpu"}
+SUPPORTED_OCR_MODEL_SIZES = {"tiny", "small", "medium"}
+
 _ENGINE_LOCK = threading.Lock()
 _ENGINE_INSTANCE: OcrCallable | None = None
+_ACTIVE_PROVIDER: str = "uninitialized"
+_DML_PATCH_APPLIED: bool = False
+
+_OCR_CONFIG: dict[str, Any] = {
+    "device": "auto",
+    "device_id": 0,
+    "model_size": "small",
+}
+
+
+def configure_ocr(
+    *,
+    device: str | None = None,
+    device_id: int | None = None,
+    model_size: str | None = None,
+    reset_engine: bool = False,
+) -> dict[str, Any]:
+    """Configure host OCR execution device (auto | dml | cuda | cpu), GPU device_id, and model size."""
+    global _ENGINE_INSTANCE, _ACTIVE_PROVIDER
+    with _ENGINE_LOCK:
+        changed = False
+        if device is not None:
+            norm_dev = str(device).strip().lower() or "auto"
+            if norm_dev not in SUPPORTED_OCR_DEVICES:
+                raise ValueError(f"Unsupported ocr_device: {device!r}. Expected one of {sorted(SUPPORTED_OCR_DEVICES)}")
+            if _OCR_CONFIG["device"] != norm_dev:
+                _OCR_CONFIG["device"] = norm_dev
+                changed = True
+        if device_id is not None:
+            norm_id = max(0, int(device_id))
+            if _OCR_CONFIG["device_id"] != norm_id:
+                _OCR_CONFIG["device_id"] = norm_id
+                changed = True
+        if model_size is not None:
+            norm_size = str(model_size).strip().lower() or "small"
+            if norm_size not in SUPPORTED_OCR_MODEL_SIZES:
+                raise ValueError(f"Unsupported ocr_model_size: {model_size!r}. Expected one of {sorted(SUPPORTED_OCR_MODEL_SIZES)}")
+            if _OCR_CONFIG["model_size"] != norm_size:
+                _OCR_CONFIG["model_size"] = norm_size
+                changed = True
+        if changed or reset_engine:
+            _ENGINE_INSTANCE = None
+            _ACTIVE_PROVIDER = "uninitialized"
+        return dict(_OCR_CONFIG)
+
+
+def _available_ort_providers() -> list[str]:
+    try:
+        import onnxruntime as ort  # type: ignore[import-untyped]
+
+        return list(ort.get_available_providers())
+    except Exception:
+        return []
+
+
+def resolve_ocr_device(requested: str | None = None, available_providers: list[str] | None = None) -> str:
+    """Resolve effective execution backend ('cuda' | 'dml' | 'cpu') from preference and available ORT providers."""
+    env_override = os.environ.get("REMOTE_CUA_OCR_DEVICE", "").strip().lower()
+    pref = (requested if requested is not None else (env_override or str(_OCR_CONFIG["device"]))).strip().lower()
+    if pref not in SUPPORTED_OCR_DEVICES:
+        pref = "auto"
+
+    providers = available_providers if available_providers is not None else _available_ort_providers()
+    if pref == "cpu":
+        return "cpu"
+    if pref == "cuda":
+        return "cuda" if "CUDAExecutionProvider" in providers else "cpu"
+    if pref == "dml":
+        return "dml" if (platform.system() == "Windows" and "DmlExecutionProvider" in providers) else "cpu"
+
+    # auto: prefer CUDA -> Windows DirectML -> CPU
+    if "CUDAExecutionProvider" in providers:
+        return "cuda"
+    if platform.system() == "Windows" and "DmlExecutionProvider" in providers:
+        return "dml"
+    return "cpu"
+
+
+def get_ocr_runtime_info() -> dict[str, Any]:
+    """Return configured and active OCR execution provider metadata."""
+    providers = _available_ort_providers()
+    return {
+        "configured_device": _OCR_CONFIG["device"],
+        "device_id": _OCR_CONFIG["device_id"],
+        "model_size": _OCR_CONFIG["model_size"],
+        "resolved_device": resolve_ocr_device(available_providers=providers),
+        "active_provider": _ACTIVE_PROVIDER,
+        "available_providers": providers,
+    }
+
+
+def _patch_rapidocr_dml_dict_bug() -> None:
+    """Work around rapidocr 3.x bug where ProviderConfig.dml_ep_cfg returns OmegaConf DictConfig instead of plain dict."""
+    global _DML_PATCH_APPLIED
+    if _DML_PATCH_APPLIED:
+        return
+    try:
+        from rapidocr.inference_engine.onnxruntime.provider_config import ProviderConfig  # type: ignore[import-untyped]
+
+        def _safe_dml_ep_cfg(self: Any) -> dict[str, Any]:
+            if self.cfg.dml_ep_cfg is not None:
+                return dict(self.cfg.dml_ep_cfg)
+            return {}
+
+        ProviderConfig.dml_ep_cfg = _safe_dml_ep_cfg  # type: ignore[method-assign]
+        _DML_PATCH_APPLIED = True
+    except Exception:
+        pass
+
+
+def _build_rapidocr_params(backend: str, device_id: int, model_size: str) -> dict[str, Any]:
+    params: dict[str, Any] = {
+        "Global.log_level": "error",
+        "EngineConfig.onnxruntime.use_cuda": False,
+        "EngineConfig.onnxruntime.use_dml": False,
+    }
+    if backend == "cuda":
+        params["EngineConfig.onnxruntime.use_cuda"] = True
+        params["EngineConfig.onnxruntime.cuda_ep_cfg.device_id"] = int(device_id)
+    elif backend == "dml":
+        params["EngineConfig.onnxruntime.use_dml"] = True
+        params["EngineConfig.onnxruntime.dml_ep_cfg"] = {"device_id": int(device_id)}
+
+    if model_size in SUPPORTED_OCR_MODEL_SIZES and model_size != "small":
+        params["Det.model_type"] = model_size
+        params["Rec.model_type"] = model_size
+    return params
+
+
+def _detect_session_provider(engine: Any) -> str:
+    for attr in ("text_det", "text_rec"):
+        sub = getattr(engine, attr, None)
+        sess_wrap = getattr(sub, "session", None)
+        inner = getattr(sess_wrap, "session", sess_wrap)
+        if hasattr(inner, "get_providers"):
+            try:
+                eps = inner.get_providers()
+                if eps:
+                    return str(eps[0])
+            except Exception:
+                pass
+    return "unknown"
+
+
+def _silence_rapidocr_loggers() -> None:
+    for logger_name in ("RapidOCR", "rapidocr"):
+        lg = logging.getLogger(logger_name)
+        lg.setLevel(logging.WARNING)
+        for h in lg.handlers:
+            if isinstance(h, logging.StreamHandler) and getattr(h, "stream", None) is sys.stdout:
+                h.stream = sys.stderr
 
 
 def _get_default_engine() -> OcrCallable:
-    """Lazy-initialize RapidOCR ONNX singleton on first OCR request (zero MCP startup overhead)."""
-    global _ENGINE_INSTANCE
+    """Lazy-initialize RapidOCR ONNX singleton with automatic GPU acceleration and CPU fallback."""
+    global _ENGINE_INSTANCE, _ACTIVE_PROVIDER
     if _ENGINE_INSTANCE is not None:
         return _ENGINE_INSTANCE
 
     with _ENGINE_LOCK:
         if _ENGINE_INSTANCE is not None:
             return _ENGINE_INSTANCE
+
+        backend = resolve_ocr_device()
+        device_id = int(_OCR_CONFIG["device_id"])
+        model_size = str(_OCR_CONFIG["model_size"])
+
         with contextlib.redirect_stdout(sys.stderr):
             try:
                 from rapidocr import RapidOCR  # type: ignore[import-untyped]
 
-                _ENGINE_INSTANCE = RapidOCR()
+                if backend == "dml":
+                    _patch_rapidocr_dml_dict_bug()
+
+                try:
+                    params = _build_rapidocr_params(backend, device_id, model_size)
+                    inst = RapidOCR(params=params)
+                    _ENGINE_INSTANCE = inst
+                    _ACTIVE_PROVIDER = (
+                        "DmlExecutionProvider"
+                        if backend == "dml"
+                        else ("CUDAExecutionProvider" if backend == "cuda" else "CPUExecutionProvider")
+                    )
+                except Exception:
+                    if backend != "cpu":
+                        # Graceful fallback to CPU when GPU initialization fails
+                        cpu_params = _build_rapidocr_params("cpu", 0, model_size)
+                        _ENGINE_INSTANCE = RapidOCR(params=cpu_params)
+                        _ACTIVE_PROVIDER = "CPUExecutionProvider"
+                    else:
+                        raise
             except ImportError:
                 from rapidocr_onnxruntime import RapidOCR as LegacyRapidOCR  # type: ignore[import-untyped]
 
                 _ENGINE_INSTANCE = LegacyRapidOCR()
-            for logger_name in ("RapidOCR", "rapidocr"):
-                lg = logging.getLogger(logger_name)
-                lg.setLevel(logging.WARNING)
-                for h in lg.handlers:
-                    if isinstance(h, logging.StreamHandler) and getattr(h, "stream", None) is sys.stdout:
-                        h.stream = sys.stderr
+                _ACTIVE_PROVIDER = "CPUExecutionProvider"
+
+            _silence_rapidocr_loggers()
         return _ENGINE_INSTANCE
 
 
@@ -122,7 +299,7 @@ def recognize_screenshot_data(
     """Run offline OCR on a Worker screenshot payload and map bounding boxes to real screen coordinates."""
     b64 = shot.get("image_base64")
     if not b64 or not isinstance(b64, str):
-        return {"ocr_available": True, "ocr_text": "", "ocr_lines": []}
+        return {"ocr_available": True, "ocr_text": "", "ocr_lines": [], "ocr_provider": _ACTIVE_PROVIDER}
 
     img_bytes = base64.b64decode(b64)
     return recognize_image_bytes(
@@ -143,6 +320,7 @@ def recognize_image_bytes(
     engine: OcrCallable | None = None,
 ) -> dict[str, Any]:
     """Recognize text and real screen coordinates from raw JPEG/PNG bytes."""
+    global _ACTIVE_PROVIDER
     with Image.open(io.BytesIO(image_bytes)) as raw_pil:
         pil_img = raw_pil.convert("RGB")
 
@@ -157,6 +335,7 @@ def recognize_image_bytes(
     scale_x = float(rw) / max(1.0, float(pil_w))
     scale_y = float(rh) / max(1.0, float(pil_h))
 
+    using_default = engine is None
     ocr_fn = engine or _get_default_engine()
     raw_items: list[tuple[list[list[float]], str, float]] = []
     used_upscale = 1.0
@@ -164,7 +343,20 @@ def recognize_image_bytes(
     for arr, up_scale in _prepare_image_variants(pil_img):
         used_upscale = up_scale
         with contextlib.redirect_stdout(sys.stderr):
-            raw_res = ocr_fn(arr)
+            try:
+                raw_res = ocr_fn(arr)
+            except Exception:
+                if using_default and _ACTIVE_PROVIDER != "CPUExecutionProvider":
+                    # Runtime GPU error -> fallback cleanly to CPU singleton and retry
+                    configure_ocr(device="cpu", reset_engine=True)
+                    ocr_fn = _get_default_engine()
+                    raw_res = ocr_fn(arr)
+                else:
+                    raise
+        if using_default:
+            detected_ep = _detect_session_provider(ocr_fn)
+            if detected_ep != "unknown":
+                _ACTIVE_PROVIDER = detected_ep
         candidate = _parse_raw_ocr_output(raw_res)
         if len(candidate) > len(raw_items):
             raw_items = candidate
@@ -195,12 +387,13 @@ def recognize_image_bytes(
             }
         )
 
-    # Sort top-to-bottom (grouping lines within ~10px vertical band), then left-to-right
+    # Sort top-to-bottom (grouping lines within ~12px vertical band), then left-to-right
     lines.sort(key=lambda item: (item["rect"][1] // 12, item["rect"][0]))
     full_text = "\n".join(item["text"] for item in lines)
 
     return {
         "ocr_available": True,
+        "ocr_provider": _ACTIVE_PROVIDER if using_default else "custom",
         "ocr_text": full_text,
         "ocr_lines": lines,
     }

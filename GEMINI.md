@@ -5,7 +5,7 @@
 本项目作为**远程运维工作区**，底层核心为 **Computer-Use MCP Server (`remote-cua-ops`)**，通过 **VMware Workstation 无头虚拟机 (`nogui`)** 在后台运行 VPN、堡垒机、`mstsc`、`Xshell`、远控软件，**完全不占用宿主机鼠标、键盘与焦点**，同时直接暴露宿主机本地串口（COM）能力，并集中维护多现场的远程接入档案。
 
 整体分为两层：
-1. **宿主机 MCP Server（`host_mcp/`）**：Python 3.11+ (`uv` + `mcp` + `httpx` + `pyserial` + `rapidocr` + `onnxruntime` + `pillow`)，通过 `vmrun.exe` 管理 VM 生命周期，内置**懒加载纯 CPU 离线 RapidOCR ONNX 引擎**（暗色终端放大反色增强 + 真实屏幕坐标映射，消除“截屏落盘 → 二次 `read_file` 读图税”），通过 HTTP 调用虚拟机内 Worker（支持批量 GUI + 宿主机 OCR 分段编排、RDP 哨兵回传、大文件流式传输与 SHA256 校验、Worker 脚本哈希防漂移检测），并直接访问宿主机串口。
+1. **宿主机 MCP Server（`host_mcp/`）**：Python 3.11+ (`uv` + `mcp` + `httpx` + `pyserial` + `rapidocr` + `onnxruntime-directml`/`onnxruntime` + `pillow`)，通过 `vmrun.exe` 管理 VM 生命周期，内置**懒加载离线 RapidOCR ONNX 引擎**（Windows 支持 DirectML GPU 自动加速与 CPU 平滑回退、暗色终端放大反色增强 + 真实屏幕坐标映射，消除“截屏落盘 → 二次 `read_file` 读图税”），通过 HTTP 调用虚拟机内 Worker（支持批量 GUI + 宿主机 OCR 分段编排、RDP 哨兵回传、大文件流式传输与 SHA256 校验、Worker 脚本哈希防漂移检测），并直接访问宿主机串口。
 2. **虚拟机 Worker Daemon（`vm_worker/`）**：零外部依赖的 PowerShell + 内嵌 C# (`NativeOps` + `CdpSession` + `CdpOps`) HTTP 服务，监听默认端口 `18765`，在交互式桌面会话中通过 `SendInput` / Win32 API 及浏览器原生 **Chrome CDP (`127.0.0.1:9222`)** 完成截屏（含坐标网格、局部裁剪、灰度压缩与未变化帧跳过）、窗口与 `#32770` 原生文件框直填、全局输入锁保护下的限时保活（`KeepAlive`）、桌面运行时状态便签（`session_state`）、零截图网页/WebSSH 控制（同源 `iframe` + `shadowRoot` 穿透、动态 `FileChooser` 拦截上传、Browser 级静默下载接管）、键鼠输入、剪贴板（文本与 FileDropList）、RDP 哨兵执行、文件流式收发、Shell 执行与日志读取。
 
 ---
@@ -25,7 +25,7 @@
     * 命令、文件与日志：`vm_exec_shell`、`vm_rdp_exec`、`vm_upload_file`、`vm_download_file`（流式传输 + SHA256 一致性校验）、`vm_read_xshell_log`
     * 浏览器与 WebSSH 零截图控制（Chrome CDP）：`vm_cdp_launch`（隔离目录 `C:\cua_chrome_profile`）、`vm_cdp_tabs`（支持 `include_iframes=True` 枚举跨源 OOPIF）、`vm_cdp_inspect`（自动穿透同源 `iframe` 与 `shadowRoot`，提取交互元素、隐藏 `<input type="file">` 与 `xterm.js` 终端文本）、`vm_cdp_act`、`vm_cdp_set_files`（支持静态文件框及 `trigger_selector`/`trigger_text` 动态 `FileChooser` 拦截静默上传）、`vm_cdp_download`（Browser 级 `setDownloadBehavior` 静默下载与 SHA256 收敛等待）
     * 宿主机本地串口：`serial_list_ports`、`serial_send_command`
-  * `ocr_engine.py`：宿主机懒加载离线 RapidOCR ONNX 封装（暗色小字 2x 放大反色增强、屏幕绝对坐标逆映射、合并行水平字符比例插值定位、标准输出静默保护 `stdio`）。
+  * `ocr_engine.py`：宿主机懒加载离线 RapidOCR ONNX 封装（支持 `config.json` 中 `ocr_device: auto|dml|cuda|cpu`、`ocr_device_id`、`ocr_model_size: tiny|small|medium` 可配置 GPU 加速与 CPU 自动回退、暗色小字 2x 放大反色增强、屏幕绝对坐标逆映射、合并行水平字符比例插值定位、标准输出静默保护 `stdio`）。
   * `vm_manager.py`：封装 `vmrun.exe` 生命周期操作。
   * `safety.py`：高危命令拦截（`check_command_safety`）与 VM 敏感路径守卫（`check_vm_file_path`）。保护所有命令/键鼠输入工具及文件读写/注入工具（拦截未授权触碰 `C:\cua_worker`、`C:\cua_chrome_profile`、系统注册表配置单元、浏览器凭据与 `.ssh` 私钥）。
   * `serial_tools.py`：宿主机本地串口枚举与命令收发。

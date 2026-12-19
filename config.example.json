@@ -5,5 +5,8 @@
   "worker_port": 18765,
   "worker_token": "CHANGE_ME_LOCAL_TOKEN",
   "xshell_log_dir": "C:\\xshell_logs",
-  "request_timeout_sec": 30
+  "request_timeout_sec": 30,
+  "ocr_device": "auto",
+  "ocr_device_id": 0,
+  "ocr_model_size": "small"
 }

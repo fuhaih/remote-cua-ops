@@ -12,10 +12,13 @@ import pytest
 from PIL import Image, ImageDraw
 
 from remote_cua_mcp.ocr_engine import (
+    configure_ocr,
+    get_ocr_runtime_info,
     locate_text_target,
     match_wait_condition,
     recognize_image_bytes,
     recognize_screenshot_data,
+    resolve_ocr_device,
 )
 
 
@@ -124,3 +127,35 @@ def test_legacy_tuple_ocr_format_compatibility() -> None:
     res = recognize_image_bytes(png_bytes, screen_width=1000, screen_height=800, engine=legacy_engine)
     # Same vertical band -> sorted left-to-right
     assert res["ocr_text"] == "LineA\nLineB"
+
+
+def test_resolve_ocr_device_preferences_and_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("REMOTE_CUA_OCR_DEVICE", raising=False)
+    assert resolve_ocr_device("auto", ["CUDAExecutionProvider", "CPUExecutionProvider"]) == "cuda"
+    assert resolve_ocr_device("auto", ["CPUExecutionProvider"]) == "cpu"
+    assert resolve_ocr_device("cuda", ["CPUExecutionProvider"]) == "cpu"
+    assert resolve_ocr_device("cpu", ["DmlExecutionProvider", "CUDAExecutionProvider", "CPUExecutionProvider"]) == "cpu"
+
+    monkeypatch.setattr("platform.system", lambda: "Windows")
+    assert resolve_ocr_device("auto", ["DmlExecutionProvider", "CPUExecutionProvider"]) == "dml"
+    assert resolve_ocr_device("dml", ["DmlExecutionProvider", "CPUExecutionProvider"]) == "dml"
+    assert resolve_ocr_device("dml", ["CPUExecutionProvider"]) == "cpu"
+
+    monkeypatch.setenv("REMOTE_CUA_OCR_DEVICE", "cpu")
+    assert resolve_ocr_device(None, ["DmlExecutionProvider", "CPUExecutionProvider"]) == "cpu"
+
+
+def test_configure_ocr_validation_and_runtime_info() -> None:
+    with pytest.raises(ValueError, match="Unsupported ocr_device"):
+        configure_ocr(device="tpu")
+    with pytest.raises(ValueError, match="Unsupported ocr_model_size"):
+        configure_ocr(model_size="giant")
+
+    cfg = configure_ocr(device="auto", device_id=0, model_size="small", reset_engine=False)
+    assert cfg == {"device": "auto", "device_id": 0, "model_size": "small"}
+    info = get_ocr_runtime_info()
+    assert info["configured_device"] == "auto"
+    assert isinstance(info["available_providers"], list)
+    if "DmlExecutionProvider" in info["available_providers"]:
+        assert info["resolved_device"] == "dml"
+        assert info["active_provider"] == "DmlExecutionProvider"
