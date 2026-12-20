@@ -1,6 +1,6 @@
 [project]
 name = "remote-cua-mcp"
-version = "0.3.0"
+version = "0.4.0"
 description = "Background Remote Ops Computer-Use MCP Server powered by VMware nogui VM"
 requires-python = ">=3.11"
 dependencies = [

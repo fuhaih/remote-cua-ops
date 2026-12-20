@@ -8,5 +8,14 @@
   "request_timeout_sec": 30,
   "ocr_device": "auto",
   "ocr_device_id": 0,
-  "ocr_model_size": "small"
+  "ocr_model_size": "small",
+  "fast_brain": {
+    "enabled": false,
+    "base_url": "http://127.0.0.1:8000/v1",
+    "api_key_env": "REMOTE_CUA_FAST_BRAIN_API_KEY",
+    "model": "Qwen2.5-VL-32B-Instruct",
+    "timeout_sec": 20,
+    "max_window_frames": 2,
+    "allow_external_hosts": false
+  }
 }

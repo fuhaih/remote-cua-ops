@@ -35,6 +35,8 @@ class FakeVM:
 
 @pytest.fixture(autouse=True)
 def reset_config(monkeypatch: pytest.MonkeyPatch) -> None:
+    server._WORKER_CAPABILITIES.clear()
+    server._reset_http_client()
     monkeypatch.setattr(
         server,
         "CONFIG",
@@ -643,11 +645,18 @@ def test_vm_cdp_set_files_validation_and_forwarding(monkeypatch: pytest.MonkeyPa
 # ---------------------------------------------------------------------------
 
 
-def test_v03_all_34_tools_registered() -> None:
+def test_v04_all_37_tools_registered() -> None:
     tools = server.mcp._tool_manager.list_tools()
     names = {t.name for t in tools}
-    assert len(names) == 34
-    for expected in ("vm_cdp_download", "vm_keepalive", "vm_session_state"):
+    assert len(names) == 37
+    for expected in (
+        "vm_cdp_download",
+        "vm_keepalive",
+        "vm_session_state",
+        "vm_wait_screen_change",
+        "vm_connect_site",
+        "vm_run_gui_goal",
+    ):
         assert expected in names
 
 

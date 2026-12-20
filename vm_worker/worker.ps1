@@ -25,6 +25,7 @@ try {
 
 $csharpCode = @"
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Collections.Specialized;
 using System.Diagnostics;
@@ -125,6 +126,40 @@ public static class NativeOps
     private static long _keepAliveTickCount = 0;
     private static string _keepAliveLastTickUtc = "";
 
+    private struct DirtyEvent
+    {
+        public long Seq;
+        public int X;
+        public int Y;
+        public int W;
+        public int H;
+        public int ChangedBlocks;
+        public double DiffRatio;
+        public long UtcTicks;
+    }
+
+    private static readonly object FrameMonitorLock = new object();
+    private static bool _frameMonitorRunning = false;
+    private static Thread _frameMonitorThread = null;
+    private static long _frameSeq = 0;
+    private static byte[] _lastFrameBytes = null;
+    private static int _lastFrameW = 0;
+    private static int _lastFrameH = 0;
+    private static int _lastFrameStride = 0;
+    private static int[] _lastDirtyRect = null;
+    private static int _lastChangedBlocks = 0;
+    private static int _lastTotalBlocks = 0;
+    private static double _lastDiffRatio = 0.0;
+    private static long _lastCaptureMs = 0;
+    private static long _lastDiffMs = 0;
+    private static long _lastChangeUtcTicks = 0;
+    private static long _lastFrameActivityTicks = DateTime.UtcNow.Ticks;
+    private static int _frameActiveFps = 8;
+    private static int _frameIdleFps = 2;
+    private static int _frameIdleAfterMs = 5000;
+    private static readonly List<DirtyEvent> _recentDirtyEvents = new List<DirtyEvent>();
+    private const int MaxDirtyEventHistory = 32;
+
     [DllImport("user32.dll", SetLastError = true)]
     private static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
 
@@ -197,7 +232,14 @@ public static class NativeOps
 
     private static void TouchInputTimestamp()
     {
-        Interlocked.Exchange(ref _lastInputUtcTicks, DateTime.UtcNow.Ticks);
+        long now = DateTime.UtcNow.Ticks;
+        Interlocked.Exchange(ref _lastInputUtcTicks, now);
+        Interlocked.Exchange(ref _lastFrameActivityTicks, now);
+    }
+
+    public static void TouchFrameActivity()
+    {
+        Interlocked.Exchange(ref _lastFrameActivityTicks, DateTime.UtcNow.Ticks);
     }
 
     private static void KeepAliveTick(object state)
@@ -1369,6 +1411,665 @@ public static class NativeOps
         {
             res["error"] = "File dialog remained open after submitting path";
         }
+        return res;
+    }
+
+    private static bool RectsIntersect(int[] a, int[] b)
+    {
+        if (a == null || b == null || a.Length != 4 || b.Length != 4) return true;
+        int ax2 = a[0] + a[2];
+        int ay2 = a[1] + a[3];
+        int bx2 = b[0] + b[2];
+        int by2 = b[1] + b[3];
+        return !(ax2 <= b[0] || bx2 <= a[0] || ay2 <= b[1] || by2 <= a[1]);
+    }
+
+    private static int[] IntersectRect(int[] a, int[] b)
+    {
+        if (a == null || a.Length != 4) return b;
+        if (b == null || b.Length != 4) return a;
+        int x1 = Math.Max(a[0], b[0]);
+        int y1 = Math.Max(a[1], b[1]);
+        int x2 = Math.Min(a[0] + a[2], b[0] + b[2]);
+        int y2 = Math.Min(a[1] + a[3], b[1] + b[3]);
+        if (x2 <= x1 || y2 <= y1) return null;
+        return new int[] { x1, y1, x2 - x1, y2 - y1 };
+    }
+
+    private static int[] UnionRect(int[] a, int[] b)
+    {
+        if (a == null || a.Length != 4) return b;
+        if (b == null || b.Length != 4) return a;
+        int x1 = Math.Min(a[0], b[0]);
+        int y1 = Math.Min(a[1], b[1]);
+        int x2 = Math.Max(a[0] + a[2], b[0] + b[2]);
+        int y2 = Math.Max(a[1] + a[3], b[1] + b[3]);
+        return new int[] { x1, y1, x2 - x1, y2 - y1 };
+    }
+
+    private static int[] PadAndClampRect(int[] rect, int pad, int maxW, int maxH, int[] clampRegion)
+    {
+        if (rect == null || rect.Length != 4 || maxW <= 0 || maxH <= 0) return null;
+        int x1 = Math.Max(0, rect[0] - pad);
+        int y1 = Math.Max(0, rect[1] - pad);
+        int x2 = Math.Min(maxW, rect[0] + rect[2] + pad);
+        int y2 = Math.Min(maxH, rect[1] + rect[3] + pad);
+        int[] padded = new int[] { x1, y1, Math.Max(1, x2 - x1), Math.Max(1, y2 - y1) };
+        if (clampRegion != null && clampRegion.Length == 4)
+        {
+            int[] inter = IntersectRect(padded, clampRegion);
+            if (inter != null) return inter;
+        }
+        return padded;
+    }
+
+    private static byte[] CaptureRawFrame24(out int width, out int height, out int stride)
+    {
+        Rectangle bounds = SystemInformation.VirtualScreen;
+        width = Math.Max(1, bounds.Width);
+        height = Math.Max(1, bounds.Height);
+        using (Bitmap bmp = new Bitmap(width, height, PixelFormat.Format24bppRgb))
+        {
+            using (Graphics g = Graphics.FromImage(bmp))
+            {
+                g.CopyFromScreen(bounds.Left, bounds.Top, 0, 0, new Size(width, height), CopyPixelOperation.SourceCopy);
+            }
+            BitmapData data = bmp.LockBits(new Rectangle(0, 0, width, height), ImageLockMode.ReadOnly, PixelFormat.Format24bppRgb);
+            try
+            {
+                stride = Math.Abs(data.Stride);
+                byte[] buf = new byte[stride * height];
+                Marshal.Copy(data.Scan0, buf, 0, buf.Length);
+                return buf;
+            }
+            finally
+            {
+                bmp.UnlockBits(data);
+            }
+        }
+    }
+
+    private static int[] ComputeDirtyRectBlocks(
+        byte[] prev,
+        byte[] curr,
+        int width,
+        int height,
+        int stride,
+        out int changedBlocks,
+        out int totalBlocks)
+    {
+        const int blockSize = 32;
+        const int sampleStep = 4;
+        const int pixelDiffThreshold = 28;
+        const int minChangedSamplesPerBlock = 2;
+
+        int cols = (width + blockSize - 1) / blockSize;
+        int rows = (height + blockSize - 1) / blockSize;
+        totalBlocks = cols * rows;
+        changedBlocks = 0;
+
+        if (prev == null || curr == null || prev.Length != curr.Length)
+        {
+            changedBlocks = totalBlocks;
+            return new int[] { 0, 0, width, height };
+        }
+
+        int minX = width;
+        int minY = height;
+        int maxX = -1;
+        int maxY = -1;
+
+        for (int by = 0; by < rows; by++)
+        {
+            int y0 = by * blockSize;
+            int y1 = Math.Min(height, y0 + blockSize);
+            for (int bx = 0; bx < cols; bx++)
+            {
+                int x0 = bx * blockSize;
+                int x1 = Math.Min(width, x0 + blockSize);
+                int hits = 0;
+                bool blockDirty = false;
+
+                for (int y = y0; y < y1 && !blockDirty; y += sampleStep)
+                {
+                    int rowOff = y * stride;
+                    for (int x = x0; x < x1; x += sampleStep)
+                    {
+                        int off = rowOff + x * 3;
+                        int d = Math.Abs(prev[off] - curr[off]) +
+                                Math.Abs(prev[off + 1] - curr[off + 1]) +
+                                Math.Abs(prev[off + 2] - curr[off + 2]);
+                        if (d > pixelDiffThreshold)
+                        {
+                            hits++;
+                            if (hits >= minChangedSamplesPerBlock)
+                            {
+                                blockDirty = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                if (blockDirty)
+                {
+                    changedBlocks++;
+                    if (x0 < minX) minX = x0;
+                    if (y0 < minY) minY = y0;
+                    if (x1 > maxX) maxX = x1;
+                    if (y1 > maxY) maxY = y1;
+                }
+            }
+        }
+
+        if (changedBlocks == 0 || maxX <= minX || maxY <= minY)
+        {
+            return null;
+        }
+        return new int[] { minX, minY, maxX - minX, maxY - minY };
+    }
+
+    private static Dictionary<string, object> EncodeFrameCrop(
+        byte[] frameBytes,
+        int frameW,
+        int frameH,
+        int frameStride,
+        int[] cropRect,
+        int quality,
+        int maxWidth,
+        bool grayscale)
+    {
+        int rx = 0;
+        int ry = 0;
+        int rw = frameW;
+        int rh = frameH;
+        bool hasRegion = false;
+
+        if (cropRect != null && cropRect.Length == 4)
+        {
+            rx = Math.Max(0, Math.Min(frameW - 1, cropRect[0]));
+            ry = Math.Max(0, Math.Min(frameH - 1, cropRect[1]));
+            rw = Math.Max(1, Math.Min(frameW - rx, cropRect[2]));
+            rh = Math.Max(1, Math.Min(frameH - ry, cropRect[3]));
+            hasRegion = true;
+        }
+
+        using (Bitmap cropBmp = new Bitmap(rw, rh, PixelFormat.Format24bppRgb))
+        {
+            BitmapData dst = cropBmp.LockBits(new Rectangle(0, 0, rw, rh), ImageLockMode.WriteOnly, PixelFormat.Format24bppRgb);
+            try
+            {
+                int dstStride = Math.Abs(dst.Stride);
+                int copyBytes = rw * 3;
+                for (int row = 0; row < rh; row++)
+                {
+                    int srcOff = (ry + row) * frameStride + rx * 3;
+                    IntPtr dstPtr = new IntPtr(dst.Scan0.ToInt64() + (long)row * dstStride);
+                    Marshal.Copy(frameBytes, srcOff, dstPtr, copyBytes);
+                }
+            }
+            finally
+            {
+                cropBmp.UnlockBits(dst);
+            }
+
+            Bitmap outputBmp = cropBmp;
+            bool ownsOutput = false;
+            int outW = rw;
+            int outH = rh;
+
+            if (maxWidth > 0 && rw > maxWidth)
+            {
+                double scale = (double)maxWidth / rw;
+                outW = maxWidth;
+                outH = Math.Max(1, (int)Math.Round(rh * scale));
+                Bitmap scaled = new Bitmap(outW, outH, PixelFormat.Format24bppRgb);
+                using (Graphics g2 = Graphics.FromImage(scaled))
+                {
+                    g2.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                    g2.DrawImage(cropBmp, 0, 0, outW, outH);
+                }
+                outputBmp = scaled;
+                ownsOutput = true;
+            }
+
+            if (grayscale)
+            {
+                Bitmap grayBmp = ConvertToGrayscaleBitmap(outputBmp);
+                if (ownsOutput) outputBmp.Dispose();
+                outputBmp = grayBmp;
+                ownsOutput = true;
+            }
+
+            try
+            {
+                using (MemoryStream ms = new MemoryStream())
+                {
+                    ImageCodecInfo jpgEncoder = ImageCodecInfo.GetImageEncoders().First(c => c.FormatID == ImageFormat.Jpeg.Guid);
+                    EncoderParameters encParams = new EncoderParameters(1);
+                    encParams.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, (long)Math.Max(20, Math.Min(100, quality)));
+                    outputBmp.Save(ms, jpgEncoder, encParams);
+                    string b64 = Convert.ToBase64String(ms.ToArray());
+
+                    var result = new Dictionary<string, object>();
+                    result["unchanged"] = false;
+                    result["image_base64"] = b64;
+                    result["mime_type"] = "image/jpeg";
+                    result["screen_width"] = frameW;
+                    result["screen_height"] = frameH;
+                    result["image_width"] = outW;
+                    result["image_height"] = outH;
+                    result["grid"] = false;
+                    result["grayscale"] = grayscale;
+                    if (hasRegion)
+                    {
+                        result["region"] = new int[] { rx, ry, rw, rh };
+                    }
+                    return result;
+                }
+            }
+            finally
+            {
+                if (ownsOutput) outputBmp.Dispose();
+            }
+        }
+    }
+
+    private static void FrameMonitorLoop()
+    {
+        while (true)
+        {
+            bool running;
+            int activeFps;
+            int idleFps;
+            int idleAfterMs;
+            lock (FrameMonitorLock)
+            {
+                running = _frameMonitorRunning;
+                activeFps = _frameActiveFps;
+                idleFps = _frameIdleFps;
+                idleAfterMs = _frameIdleAfterMs;
+            }
+            if (!running) break;
+
+            Stopwatch loopSw = Stopwatch.StartNew();
+            try
+            {
+                Stopwatch capSw = Stopwatch.StartNew();
+                int w, h, stride;
+                byte[] curr = CaptureRawFrame24(out w, out h, out stride);
+                capSw.Stop();
+
+                byte[] prev;
+                int prevW, prevH;
+                lock (FrameMonitorLock)
+                {
+                    prev = _lastFrameBytes;
+                    prevW = _lastFrameW;
+                    prevH = _lastFrameH;
+                }
+
+                Stopwatch diffSw = Stopwatch.StartNew();
+                int changedBlocks = 0;
+                int totalBlocks = 1;
+                int[] dirty = null;
+
+                if (prev == null || prevW != w || prevH != h)
+                {
+                    dirty = new int[] { 0, 0, w, h };
+                    changedBlocks = ((w + 31) / 32) * ((h + 31) / 32);
+                    totalBlocks = Math.Max(1, changedBlocks);
+                }
+                else
+                {
+                    dirty = ComputeDirtyRectBlocks(prev, curr, w, h, stride, out changedBlocks, out totalBlocks);
+                }
+                diffSw.Stop();
+
+                lock (FrameMonitorLock)
+                {
+                    _lastCaptureMs = capSw.ElapsedMilliseconds;
+                    _lastDiffMs = diffSw.ElapsedMilliseconds;
+                    _lastFrameBytes = curr;
+                    _lastFrameW = w;
+                    _lastFrameH = h;
+                    _lastFrameStride = stride;
+                    _lastTotalBlocks = totalBlocks;
+
+                    if (dirty != null)
+                    {
+                        _frameSeq++;
+                        long nowTicks = DateTime.UtcNow.Ticks;
+                        double ratio = (double)changedBlocks / Math.Max(1, totalBlocks);
+                        _lastDirtyRect = dirty;
+                        _lastChangedBlocks = changedBlocks;
+                        _lastDiffRatio = Math.Round(ratio, 6);
+                        _lastChangeUtcTicks = nowTicks;
+
+                        var ev = new DirtyEvent();
+                        ev.Seq = _frameSeq;
+                        ev.X = dirty[0];
+                        ev.Y = dirty[1];
+                        ev.W = dirty[2];
+                        ev.H = dirty[3];
+                        ev.ChangedBlocks = changedBlocks;
+                        ev.DiffRatio = _lastDiffRatio;
+                        ev.UtcTicks = nowTicks;
+                        _recentDirtyEvents.Add(ev);
+                        if (_recentDirtyEvents.Count > MaxDirtyEventHistory)
+                        {
+                            _recentDirtyEvents.RemoveAt(0);
+                        }
+                        Monitor.PulseAll(FrameMonitorLock);
+                    }
+                }
+            }
+            catch
+            {
+                Thread.Sleep(250);
+            }
+
+            long actTicks = Interlocked.Read(ref _lastFrameActivityTicks);
+            double sinceActMs = (DateTime.UtcNow - new DateTime(actTicks, DateTimeKind.Utc)).TotalMilliseconds;
+            int targetFps = (sinceActMs <= idleAfterMs) ? activeFps : idleFps;
+            int targetPeriodMs = Math.Max(50, 1000 / Math.Max(1, targetFps));
+            int sleepMs = targetPeriodMs - (int)loopSw.ElapsedMilliseconds;
+            if (sleepMs > 5)
+            {
+                Thread.Sleep(sleepMs);
+            }
+        }
+    }
+
+    public static Dictionary<string, object> StartFrameMonitor(int activeFps, int idleFps, int idleAfterMs)
+    {
+        lock (FrameMonitorLock)
+        {
+            _frameActiveFps = Math.Max(2, Math.Min(15, activeFps));
+            _frameIdleFps = Math.Max(1, Math.Min(_frameActiveFps, idleFps));
+            _frameIdleAfterMs = Math.Max(1000, Math.Min(60000, idleAfterMs));
+
+            if (!_frameMonitorRunning)
+            {
+                _frameMonitorRunning = true;
+                _frameMonitorThread = new Thread(FrameMonitorLoop);
+                _frameMonitorThread.IsBackground = true;
+                _frameMonitorThread.Name = "CuaFrameMonitor";
+                _frameMonitorThread.Start();
+            }
+        }
+        TouchFrameActivity();
+        return GetFrameState();
+    }
+
+    public static void StopFrameMonitor()
+    {
+        Thread t = null;
+        lock (FrameMonitorLock)
+        {
+            _frameMonitorRunning = false;
+            t = _frameMonitorThread;
+            _frameMonitorThread = null;
+            Monitor.PulseAll(FrameMonitorLock);
+        }
+        if (t != null)
+        {
+            try { t.Join(1000); } catch { }
+        }
+    }
+
+    public static Dictionary<string, object> GetFrameState()
+    {
+        lock (FrameMonitorLock)
+        {
+            var d = new Dictionary<string, object>();
+            d["running"] = _frameMonitorRunning;
+            d["frame_seq"] = _frameSeq;
+            d["screen_width"] = _lastFrameW;
+            d["screen_height"] = _lastFrameH;
+            d["dirty_rect"] = _lastDirtyRect != null ? (object)new int[] { _lastDirtyRect[0], _lastDirtyRect[1], _lastDirtyRect[2], _lastDirtyRect[3] } : null;
+            d["changed_blocks"] = _lastChangedBlocks;
+            d["total_blocks"] = _lastTotalBlocks;
+            d["diff_ratio"] = _lastDiffRatio;
+            d["active_fps"] = _frameActiveFps;
+            d["idle_fps"] = _frameIdleFps;
+            d["capture_ms"] = _lastCaptureMs;
+            d["diff_ms"] = _lastDiffMs;
+            d["last_change_utc"] = _lastChangeUtcTicks > 0 ? new DateTime(_lastChangeUtcTicks, DateTimeKind.Utc).ToString("o") : "";
+            return d;
+        }
+    }
+
+    private static int[] GetMergedDirtyRectLocked(long sinceSeq, int[] watchRegion, out int totalChangedBlocks, out double maxDiffRatio)
+    {
+        totalChangedBlocks = 0;
+        maxDiffRatio = 0.0;
+        int[] merged = null;
+        bool matchedAny = false;
+
+        foreach (DirtyEvent ev in _recentDirtyEvents)
+        {
+            if (ev.Seq <= sinceSeq) continue;
+            int[] r = new int[] { ev.X, ev.Y, ev.W, ev.H };
+            if (watchRegion != null && !RectsIntersect(r, watchRegion)) continue;
+            matchedAny = true;
+            merged = UnionRect(merged, r);
+            totalChangedBlocks += ev.ChangedBlocks;
+            if (ev.DiffRatio > maxDiffRatio) maxDiffRatio = ev.DiffRatio;
+        }
+
+        if (!matchedAny && _frameSeq > sinceSeq && _recentDirtyEvents.Count > 0 && sinceSeq < _recentDirtyEvents[0].Seq)
+        {
+            merged = watchRegion != null ? new int[] { watchRegion[0], watchRegion[1], watchRegion[2], watchRegion[3] } : new int[] { 0, 0, _lastFrameW, _lastFrameH };
+            totalChangedBlocks = _lastTotalBlocks;
+            maxDiffRatio = 1.0;
+        }
+        return merged;
+    }
+
+    public static Dictionary<string, object> WaitForFrameChange(
+        long sinceSeq,
+        int timeoutMs,
+        int settleMs,
+        int[] watchRegion,
+        bool includeImage,
+        int quality,
+        int maxWidth,
+        bool grayscale)
+    {
+        if (!_frameMonitorRunning)
+        {
+            StartFrameMonitor(_frameActiveFps, _frameIdleFps, _frameIdleAfterMs);
+        }
+        TouchFrameActivity();
+
+        int tMs = Math.Max(100, Math.Min(60000, timeoutMs));
+        int sMs = Math.Max(0, Math.Min(5000, settleMs));
+        Stopwatch sw = Stopwatch.StartNew();
+
+        long baseSeq = sinceSeq;
+        bool changed = false;
+        int[] mergedDirty = null;
+        int changedBlocks = 0;
+        double diffRatio = 0.0;
+        long finalSeq = 0;
+        byte[] snapBytes = null;
+        int snapW = 0;
+        int snapH = 0;
+        int snapStride = 0;
+        long lastCapMs = 0;
+        long lastDiffMs = 0;
+
+        lock (FrameMonitorLock)
+        {
+            if (baseSeq < 0) baseSeq = _frameSeq;
+            if (baseSeq == 0) baseSeq = _frameSeq;
+
+            long observedSeq = baseSeq;
+            long lastChangeSeenMs = -1;
+
+            while (true)
+            {
+                int cb;
+                double dr;
+                int[] dirty = GetMergedDirtyRectLocked(baseSeq, watchRegion, out cb, out dr);
+                if (dirty != null)
+                {
+                    if (_frameSeq > observedSeq)
+                    {
+                        observedSeq = _frameSeq;
+                        lastChangeSeenMs = sw.ElapsedMilliseconds;
+                    }
+                    changed = true;
+                    mergedDirty = dirty;
+                    changedBlocks = cb;
+                    diffRatio = dr;
+
+                    if (sMs <= 0)
+                    {
+                        break;
+                    }
+                    long quietMs = sw.ElapsedMilliseconds - lastChangeSeenMs;
+                    if (quietMs >= sMs)
+                    {
+                        break;
+                    }
+                    long remTotal = tMs - sw.ElapsedMilliseconds;
+                    if (remTotal <= 0)
+                    {
+                        break;
+                    }
+                    int waitStep = (int)Math.Min(remTotal, Math.Max(10, sMs - quietMs));
+                    Monitor.Wait(FrameMonitorLock, waitStep);
+                }
+                else
+                {
+                    long rem = tMs - sw.ElapsedMilliseconds;
+                    if (rem <= 0)
+                    {
+                        break;
+                    }
+                    Monitor.Wait(FrameMonitorLock, (int)Math.Min(rem, 500));
+                }
+            }
+
+            finalSeq = _frameSeq;
+            snapW = _lastFrameW;
+            snapH = _lastFrameH;
+            snapStride = _lastFrameStride;
+            lastCapMs = _lastCaptureMs;
+            lastDiffMs = _lastDiffMs;
+            if (includeImage && changed && _lastFrameBytes != null && mergedDirty != null)
+            {
+                snapBytes = _lastFrameBytes;
+            }
+        }
+
+        Dictionary<string, object> res;
+        if (includeImage && changed && snapBytes != null && mergedDirty != null)
+        {
+            int[] crop = PadAndClampRect(mergedDirty, 10, snapW, snapH, watchRegion);
+            res = EncodeFrameCrop(snapBytes, snapW, snapH, snapStride, crop, quality, maxWidth, grayscale);
+        }
+        else
+        {
+            res = new Dictionary<string, object>();
+            res["unchanged"] = !changed;
+            res["screen_width"] = snapW;
+            res["screen_height"] = snapH;
+        }
+
+        res["ok"] = true;
+        res["changed"] = changed;
+        res["timed_out"] = !changed;
+        res["frame_seq"] = finalSeq;
+        res["since_seq"] = baseSeq;
+        res["dirty_rect"] = mergedDirty;
+        res["changed_blocks"] = changedBlocks;
+        res["diff_ratio"] = Math.Round(diffRatio, 6);
+        res["elapsed_ms"] = sw.ElapsedMilliseconds;
+        res["capture_ms"] = lastCapMs;
+        res["diff_ms"] = lastDiffMs;
+        return res;
+    }
+
+    public static Dictionary<string, object> CaptureDirtyRegion(
+        long sinceSeq,
+        int[] fallbackRegion,
+        int quality,
+        int maxWidth,
+        bool grayscale)
+    {
+        if (!_frameMonitorRunning)
+        {
+            StartFrameMonitor(_frameActiveFps, _frameIdleFps, _frameIdleAfterMs);
+        }
+        TouchFrameActivity();
+
+        byte[] snapBytes = null;
+        int snapW = 0;
+        int snapH = 0;
+        int snapStride = 0;
+        int[] dirty = null;
+        long seq = 0;
+        int cb = 0;
+        double dr = 0.0;
+
+        lock (FrameMonitorLock)
+        {
+            seq = _frameSeq;
+            snapBytes = _lastFrameBytes;
+            snapW = _lastFrameW;
+            snapH = _lastFrameH;
+            snapStride = _lastFrameStride;
+            if (sinceSeq > 0)
+            {
+                dirty = GetMergedDirtyRectLocked(sinceSeq, fallbackRegion, out cb, out dr);
+            }
+            else if (_lastDirtyRect != null)
+            {
+                dirty = new int[] { _lastDirtyRect[0], _lastDirtyRect[1], _lastDirtyRect[2], _lastDirtyRect[3] };
+                cb = _lastChangedBlocks;
+                dr = _lastDiffRatio;
+                if (fallbackRegion != null && !RectsIntersect(dirty, fallbackRegion))
+                {
+                    dirty = null;
+                }
+            }
+        }
+
+        if (snapBytes == null || snapW <= 0 || snapH <= 0)
+        {
+            var fresh = CaptureScreen(maxWidth, quality, false, fallbackRegion, grayscale, false);
+            fresh["frame_seq"] = seq;
+            fresh["dirty_rect"] = fallbackRegion;
+            return fresh;
+        }
+
+        if (dirty == null && sinceSeq > 0)
+        {
+            var unchangedRes = new Dictionary<string, object>();
+            unchangedRes["ok"] = true;
+            unchangedRes["unchanged"] = true;
+            unchangedRes["changed"] = false;
+            unchangedRes["frame_seq"] = seq;
+            unchangedRes["since_seq"] = sinceSeq;
+            unchangedRes["screen_width"] = snapW;
+            unchangedRes["screen_height"] = snapH;
+            unchangedRes["dirty_rect"] = null;
+            unchangedRes["diff_ratio"] = 0.0;
+            if (fallbackRegion != null) unchangedRes["region"] = fallbackRegion;
+            return unchangedRes;
+        }
+
+        int[] crop = dirty != null ? PadAndClampRect(dirty, 10, snapW, snapH, fallbackRegion) : fallbackRegion;
+        var res = EncodeFrameCrop(snapBytes, snapW, snapH, snapStride, crop, quality, maxWidth, grayscale);
+        res["ok"] = true;
+        res["changed"] = (dirty != null);
+        res["frame_seq"] = seq;
+        res["dirty_rect"] = dirty;
+        res["changed_blocks"] = cb;
+        res["diff_ratio"] = Math.Round(dr, 6);
         return res;
     }
 }
@@ -3559,6 +4260,299 @@ public static class CdpOps
         throw new ArgumentException("Unsupported download action: " + act);
     }
 }
+
+public static class WorkerHttpHost
+{
+    private static HttpListener _listener = null;
+    private static Thread _acceptThread = null;
+    private static BlockingCollection<HttpListenerContext> _psQueue = null;
+    private static volatile bool _running = false;
+    private static string _token = "";
+    private static string _workerScriptSha256 = "";
+    private static string _workerVersion = "0.4.0";
+    private static readonly object SessionStateLock = new object();
+    private static string _sessionStateJsonCache = null;
+
+    private static readonly string[] Capabilities = new string[]
+    {
+        "native",
+        "cdp",
+        "cdp_iframe",
+        "cdp_file_chooser",
+        "cdp_download",
+        "file_dialog",
+        "keepalive",
+        "session_state",
+        "region_settle",
+        "grayscale_diff",
+        "concurrent_read",
+        "frame_monitor",
+        "dirty_rect_wait"
+    };
+
+    private static JavaScriptSerializer CreateSerializer()
+    {
+        var ser = new JavaScriptSerializer();
+        ser.MaxJsonLength = int.MaxValue;
+        return ser;
+    }
+
+    public static void SetSessionStateCacheJson(string stateJson)
+    {
+        lock (SessionStateLock)
+        {
+            _sessionStateJsonCache = string.IsNullOrWhiteSpace(stateJson) ? "{}" : stateJson;
+        }
+    }
+
+    private static bool ParseBool(string val)
+    {
+        if (string.IsNullOrWhiteSpace(val)) return false;
+        string v = val.Trim().ToLowerInvariant();
+        return v == "true" || v == "1" || v == "yes";
+    }
+
+    private static int ParseInt(string val, int fallback)
+    {
+        int parsed;
+        if (!string.IsNullOrWhiteSpace(val) && int.TryParse(val.Trim(), out parsed)) return parsed;
+        return fallback;
+    }
+
+    private static long ParseLong(string val, long fallback)
+    {
+        long parsed;
+        if (!string.IsNullOrWhiteSpace(val) && long.TryParse(val.Trim(), out parsed)) return parsed;
+        return fallback;
+    }
+
+    private static int[] ParseRegion(string raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return null;
+        string[] parts = raw.Split(',');
+        if (parts.Length != 4) throw new ArgumentException("Invalid region format, expected x,y,w,h");
+        return new int[]
+        {
+            int.Parse(parts[0].Trim()),
+            int.Parse(parts[1].Trim()),
+            int.Parse(parts[2].Trim()),
+            int.Parse(parts[3].Trim())
+        };
+    }
+
+    public static void SendRawJson(HttpListenerResponse res, int statusCode, string json)
+    {
+        try
+        {
+            res.StatusCode = statusCode;
+            res.KeepAlive = true;
+            res.ContentType = "application/json; charset=utf-8";
+            byte[] bytes = Encoding.UTF8.GetBytes(json);
+            res.ContentLength64 = bytes.Length;
+            res.OutputStream.Write(bytes, 0, bytes.Length);
+            res.OutputStream.Close();
+        }
+        catch { }
+    }
+
+    public static void SendJson(HttpListenerResponse res, int statusCode, object data)
+    {
+        string json = CreateSerializer().Serialize(data);
+        SendRawJson(res, statusCode, json);
+    }
+
+    public static void Start(int port, string token, string scriptSha256)
+    {
+        _token = token ?? "";
+        _workerScriptSha256 = scriptSha256 ?? "";
+        _psQueue = new BlockingCollection<HttpListenerContext>(256);
+        _listener = new HttpListener();
+        _listener.Prefixes.Add("http://+:" + port.ToString() + "/");
+        _listener.Start();
+        _running = true;
+
+        _acceptThread = new Thread(AcceptLoop);
+        _acceptThread.IsBackground = true;
+        _acceptThread.Name = "CuaHttpAcceptLoop";
+        _acceptThread.Start();
+    }
+
+    public static void Stop()
+    {
+        _running = false;
+        try { if (_psQueue != null) _psQueue.CompleteAdding(); } catch { }
+        try { if (_listener != null && _listener.IsListening) _listener.Stop(); } catch { }
+        try { if (_listener != null) _listener.Close(); } catch { }
+        if (_acceptThread != null)
+        {
+            try { _acceptThread.Join(1000); } catch { }
+            _acceptThread = null;
+        }
+    }
+
+    public static HttpListenerContext TakeNextContext()
+    {
+        if (_psQueue == null) return null;
+        try
+        {
+            HttpListenerContext ctx;
+            if (_psQueue.TryTake(out ctx, Timeout.Infinite))
+            {
+                return ctx;
+            }
+            return null;
+        }
+        catch (InvalidOperationException)
+        {
+            return null;
+        }
+        catch (OperationCanceledException)
+        {
+            return null;
+        }
+    }
+
+    private static void AcceptLoop()
+    {
+        while (_running && _listener != null && _listener.IsListening)
+        {
+            HttpListenerContext ctx = null;
+            try
+            {
+                ctx = _listener.GetContext();
+            }
+            catch
+            {
+                if (!_running) break;
+                continue;
+            }
+            ThreadPool.QueueUserWorkItem(DispatchContext, ctx);
+        }
+    }
+
+    private static void DispatchContext(object state)
+    {
+        HttpListenerContext ctx = (HttpListenerContext)state;
+        HttpListenerRequest req = ctx.Request;
+        HttpListenerResponse res = ctx.Response;
+
+        try
+        {
+            string auth = req.Headers["Authorization"];
+            if (!string.IsNullOrEmpty(_token) && auth != "Bearer " + _token)
+            {
+                var err = new Dictionary<string, object>();
+                err["error"] = "Unauthorized";
+                SendJson(res, 401, err);
+                return;
+            }
+
+            string method = req.HttpMethod.ToUpperInvariant();
+            string path = req.Url.AbsolutePath.ToLowerInvariant();
+
+            if (method == "GET")
+            {
+                if (path == "/health")
+                {
+                    var info = NativeOps.GetForegroundInfo();
+                    info["status"] = "ok";
+                    info["worker_version"] = _workerVersion;
+                    info["script_sha256"] = _workerScriptSha256;
+                    info["cdp_supported"] = true;
+                    info["capabilities"] = Capabilities;
+                    info["keepalive"] = NativeOps.GetKeepAliveStatus();
+                    info["frame_monitor"] = NativeOps.GetFrameState();
+                    SendJson(res, 200, info);
+                    return;
+                }
+                if (path == "/frame/state")
+                {
+                    SendJson(res, 200, NativeOps.GetFrameState());
+                    return;
+                }
+                if (path == "/frame/wait")
+                {
+                    long sinceSeq = ParseLong(req.QueryString["since_seq"], 0L);
+                    int timeoutMs = ParseInt(req.QueryString["timeout_ms"], 10000);
+                    int settleMs = ParseInt(req.QueryString["settle_ms"], 250);
+                    int[] region = ParseRegion(req.QueryString["region"]);
+                    bool includeImage = string.IsNullOrWhiteSpace(req.QueryString["include_image"]) ? true : ParseBool(req.QueryString["include_image"]);
+                    int quality = ParseInt(req.QueryString["quality"], 88);
+                    int maxWidth = ParseInt(req.QueryString["max_width"], 0);
+                    bool grayscale = ParseBool(req.QueryString["grayscale"]);
+                    var waitRes = NativeOps.WaitForFrameChange(sinceSeq, timeoutMs, settleMs, region, includeImage, quality, maxWidth, grayscale);
+                    SendJson(res, 200, waitRes);
+                    return;
+                }
+                if (path == "/frame/dirty")
+                {
+                    long sinceSeq = ParseLong(req.QueryString["since_seq"], 0L);
+                    int[] region = ParseRegion(req.QueryString["region"]);
+                    int quality = ParseInt(req.QueryString["quality"], 88);
+                    int maxWidth = ParseInt(req.QueryString["max_width"], 0);
+                    bool grayscale = ParseBool(req.QueryString["grayscale"]);
+                    var dirtyRes = NativeOps.CaptureDirtyRegion(sinceSeq, region, quality, maxWidth, grayscale);
+                    SendJson(res, 200, dirtyRes);
+                    return;
+                }
+                if (path == "/keepalive")
+                {
+                    SendJson(res, 200, NativeOps.GetKeepAliveStatus());
+                    return;
+                }
+                if (path == "/windows")
+                {
+                    var d = new Dictionary<string, object>();
+                    d["windows"] = NativeOps.ListWindows();
+                    SendJson(res, 200, d);
+                    return;
+                }
+                if (path == "/screenshot")
+                {
+                    int mw = ParseInt(req.QueryString["max_width"], 1280);
+                    int q = ParseInt(req.QueryString["quality"], 80);
+                    bool gridFlag = ParseBool(req.QueryString["grid"]);
+                    bool grayFlag = ParseBool(req.QueryString["grayscale"]);
+                    bool skipFlag = ParseBool(req.QueryString["skip_if_unchanged"]);
+                    int[] regionArr = ParseRegion(req.QueryString["region"]);
+                    var shot = NativeOps.CaptureScreen(mw, q, gridFlag, regionArr, grayFlag, skipFlag);
+                    SendJson(res, 200, shot);
+                    return;
+                }
+                if (path == "/session/state")
+                {
+                    string cached = null;
+                    lock (SessionStateLock)
+                    {
+                        cached = _sessionStateJsonCache;
+                    }
+                    if (cached != null)
+                    {
+                        SendRawJson(res, 200, "{\"ok\":true,\"action\":\"get\",\"state\":" + cached + "}");
+                        return;
+                    }
+                }
+            }
+
+            if (_psQueue != null && !_psQueue.IsAddingCompleted)
+            {
+                _psQueue.Add(ctx);
+            }
+            else
+            {
+                var err = new Dictionary<string, object>();
+                err["error"] = "Worker shutting down";
+                SendJson(res, 503, err);
+            }
+        }
+        catch (Exception ex)
+        {
+            var err = new Dictionary<string, object>();
+            err["error"] = ex.Message;
+            SendJson(res, 500, err);
+        }
+    }
+}
 '@
 
 Add-Type -TypeDefinition ($csharpCode + "`r`n" + $cdpCsharpCode) -ReferencedAssemblies System.dll, System.Drawing, System.Windows.Forms, System.Core, System.Web.Extensions
@@ -3566,6 +4560,7 @@ Add-Type -TypeDefinition ($csharpCode + "`r`n" + $cdpCsharpCode) -ReferencedAsse
 function Send-JsonResponse {
     param($Response, $Data, [int]$StatusCode = 200)
     $Response.StatusCode = $StatusCode
+    $Response.KeepAlive = $true
     $Response.ContentType = "application/json; charset=utf-8"
     $json = $Data | ConvertTo-Json -Depth 12 -Compress
     $bytes = [System.Text.Encoding]::UTF8.GetBytes($json)
@@ -3737,6 +4732,7 @@ function Invoke-SessionStateOp {
         Remove-Item -LiteralPath $sessionStatePath -Force
     }
     Move-Item -LiteralPath $tmpFile -Destination $sessionStatePath -Force
+    [WorkerHttpHost]::SetSessionStateCacheJson($outJson)
 
     return @{
         ok = $true
@@ -3752,32 +4748,37 @@ function Parse-BoolQuery {
     return ($v -eq "true" -or $v -eq "1" -or $v -eq "yes")
 }
 
-$listener = New-Object System.Net.HttpListener
+# Warm session state cache for concurrent read-only GET /session/state
+try {
+    $initState = Invoke-SessionStateOp -Action "get"
+    $initJson = $initState.state | ConvertTo-Json -Depth 10 -Compress
+    [WorkerHttpHost]::SetSessionStateCacheJson($initJson)
+} catch {
+    [WorkerHttpHost]::SetSessionStateCacheJson("{}")
+}
+
+# Start background GDI+ dirty-rect frame monitor (8 FPS active, 2 FPS idle)
+[void][NativeOps]::StartFrameMonitor(8, 2, 5000)
+
 $prefix = "http://+:$Port/"
-$listener.Prefixes.Add($prefix)
-$listener.Start()
-Write-Host "[Worker] Remote CUA Worker listening on $prefix"
+[WorkerHttpHost]::Start($Port, $Token, $workerScriptSha256)
+Write-Host "[Worker] Remote CUA Worker v0.4.0 listening on $prefix (concurrent read-only routes + frame monitor active)"
 
 try {
-    while ($listener.IsListening) {
-        $ctx = $listener.GetContext()
+    while ($true) {
+        $ctx = [WorkerHttpHost]::TakeNextContext()
+        if ($null -eq $ctx) { break }
         $req = $ctx.Request
         $res = $ctx.Response
 
         try {
-            $auth = $req.Headers["Authorization"]
-            if ($Token -and $auth -ne "Bearer $Token") {
-                Send-JsonResponse -Response $res -StatusCode 401 -Data @{ error = "Unauthorized" }
-                continue
-            }
-
             $method = $req.HttpMethod.ToUpper()
             $path = $req.Url.AbsolutePath.ToLower()
 
             if ($method -eq "GET" -and $path -eq "/health") {
                 $info = [NativeOps]::GetForegroundInfo()
                 $info["status"] = "ok"
-                $info["worker_version"] = "0.3.0"
+                $info["worker_version"] = "0.4.0"
                 $info["script_sha256"] = $workerScriptSha256
                 $info["cdp_supported"] = $true
                 $info["capabilities"] = @(
@@ -3790,10 +4791,28 @@ try {
                     "keepalive",
                     "session_state",
                     "region_settle",
-                    "grayscale_diff"
+                    "grayscale_diff",
+                    "concurrent_read",
+                    "frame_monitor",
+                    "dirty_rect_wait"
                 )
                 $info["keepalive"] = [NativeOps]::GetKeepAliveStatus()
+                $info["frame_monitor"] = [NativeOps]::GetFrameState()
                 Send-JsonResponse -Response $res -Data $info
+            }
+            elseif ($method -eq "POST" -and $path -eq "/frame/monitor") {
+                $b = Read-JsonBody $req
+                $en = if ($null -ne $b.enabled) { [bool]$b.enabled } else { $true }
+                if ($en) {
+                    $afps = if ($null -ne $b.active_fps) { [int]$b.active_fps } else { 8 }
+                    $ifps = if ($null -ne $b.idle_fps) { [int]$b.idle_fps } else { 2 }
+                    $iafter = if ($null -ne $b.idle_after_ms) { [int]$b.idle_after_ms } else { 5000 }
+                    $fmRes = [NativeOps]::StartFrameMonitor($afps, $ifps, $iafter)
+                } else {
+                    [NativeOps]::StopFrameMonitor()
+                    $fmRes = [NativeOps]::GetFrameState()
+                }
+                Send-JsonResponse -Response $res -Data $fmRes
             }
             elseif ($method -eq "GET" -and $path -eq "/screenshot") {
                 $mw = 1280
@@ -4299,5 +5318,6 @@ try {
     }
 }
 finally {
-    $listener.Stop()
+    [NativeOps]::StopFrameMonitor()
+    [WorkerHttpHost]::Stop()
 }

@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import threading
 import time
 from pathlib import Path
 from typing import Any, Iterator
@@ -13,6 +14,13 @@ import httpx
 from mcp.server.mcpserver import MCPServer
 from mcp.types import ImageContent, TextContent
 
+from .fast_brain import FastBrainConfig, run_gui_goal
+from .frame_stream import (
+    list_frame_hooks,
+    register_frame_hook,
+    unregister_frame_hook,
+    wait_for_filtered_frame_change,
+)
 from .ocr_engine import (
     configure_ocr,
     get_ocr_runtime_info,
@@ -22,6 +30,12 @@ from .ocr_engine import (
 )
 from .safety import check_command_safety, check_vm_file_path
 from .serial_tools import list_serial_ports, send_serial_command
+from .site_connect import (
+    PlaybookStore,
+    build_template_steps,
+    execute_site_playbook,
+    list_builtin_templates,
+)
 from .vm_manager import VMManager
 
 DEFAULT_CONFIG_PATH = Path(__file__).resolve().parents[3] / "config.json"
@@ -83,6 +97,19 @@ SUPPORTED_SESSION_STATE_ACTIONS = {
     "clear",
 }
 
+SUPPORTED_CONNECT_SITE_ACTIONS = {
+    "connect",
+    "record",
+    "inspect",
+    "list_templates",
+    "clear_cache",
+}
+
+_HTTP_CLIENT_LOCK = threading.Lock()
+_HTTP_CLIENT: httpx.Client | None = None
+_WORKER_CAPABILITIES: set[str] = set()
+_PLAYBOOK_STORE = PlaybookStore()
+
 
 def _validate_cdp_port(cdp_port: int) -> int:
     port = int(cdp_port)
@@ -138,6 +165,34 @@ def _headers() -> dict[str, str]:
     return {"Authorization": f"Bearer {token}"} if token else {}
 
 
+def _get_http_client() -> httpx.Client:
+    """Return a shared persistent HTTP/1.1 keep-alive client bypassing host proxies."""
+    global _HTTP_CLIENT
+    with _HTTP_CLIENT_LOCK:
+        if _HTTP_CLIENT is None or _HTTP_CLIENT.is_closed:
+            _HTTP_CLIENT = httpx.Client(
+                trust_env=False,
+                limits=httpx.Limits(
+                    max_connections=16,
+                    max_keepalive_connections=8,
+                    keepalive_expiry=10.0,
+                ),
+            )
+        return _HTTP_CLIENT
+
+
+def _reset_http_client() -> None:
+    """Close and reset the persistent HTTP client pool."""
+    global _HTTP_CLIENT
+    with _HTTP_CLIENT_LOCK:
+        if _HTTP_CLIENT is not None and not _HTTP_CLIENT.is_closed:
+            try:
+                _HTTP_CLIENT.close()
+            except Exception:
+                pass
+        _HTTP_CLIENT = None
+
+
 def _request(
     method: str,
     path: str,
@@ -148,10 +203,21 @@ def _request(
 ) -> dict[str, Any]:
     req_timeout = timeout if timeout is not None else CONFIG.get("request_timeout_sec", 30)
     url = _worker_base_url() + path
-    with httpx.Client(timeout=req_timeout, trust_env=False) as client:
-        resp = client.request(method, url, headers=_headers(), params=params, json=json_body)
+    upper_method = method.upper()
+    client = _get_http_client()
+    try:
+        resp = client.request(upper_method, url, headers=_headers(), params=params, json=json_body, timeout=req_timeout)
         resp.raise_for_status()
         return resp.json()
+    except (httpx.RemoteProtocolError, httpx.ReadError):
+        # Stale keep-alive socket after Worker restart: rebuild pool and retry idempotent GET once.
+        _reset_http_client()
+        if upper_method == "GET":
+            client = _get_http_client()
+            resp = client.request(upper_method, url, headers=_headers(), params=params, json=json_body, timeout=req_timeout)
+            resp.raise_for_status()
+            return resp.json()
+        raise
 
 
 def _blocked_response(reason: str | None, command: str, **extra: Any) -> dict[str, Any]:
@@ -333,13 +399,20 @@ def vm_status() -> dict[str, Any]:
     if vmrun_ip and vmrun_ip != ip:
         result["vmrun_ip"] = vmrun_ip
 
-    if isinstance(worker_health, dict) and "script_sha256" in worker_health:
-        local_sha = _compute_local_worker_sha256()
-        remote_sha = str(worker_health.get("script_sha256") or "").strip().lower()
-        if local_sha and remote_sha:
-            result["local_worker_sha256"] = local_sha
-            result["worker_drift"] = remote_sha != local_sha
+    if isinstance(worker_health, dict):
+        caps = worker_health.get("capabilities")
+        if isinstance(caps, list):
+            _WORKER_CAPABILITIES.clear()
+            _WORKER_CAPABILITIES.update(str(c) for c in caps)
+        if "script_sha256" in worker_health:
+            local_sha = _compute_local_worker_sha256()
+            remote_sha = str(worker_health.get("script_sha256") or "").strip().lower()
+            if local_sha and remote_sha:
+                result["local_worker_sha256"] = local_sha
+                result["worker_drift"] = remote_sha != local_sha
     result["ocr_runtime"] = get_ocr_runtime_info()
+    result["fast_brain_enabled"] = FastBrainConfig.from_dict(CONFIG.get("fast_brain")).enabled
+    result["frame_hooks"] = list_frame_hooks()
     return result
 
 
@@ -465,12 +538,39 @@ def vm_screenshot(
     include_image: bool = True,
     grayscale: bool = False,
     skip_if_unchanged: bool = False,
+    dirty_only: bool = False,
+    since_seq: int = 0,
 ) -> list[ImageContent | TextContent] | dict[str, Any]:
     """Capture the VM screen in the background.
 
     Pass ocr=True, include_image=False to return pure OCR text JSON in 1 turn without saving/reading an image file.
+    Pass dirty_only=True (optionally with since_seq) to fetch ONLY the latest 1:1 changed dirty rectangle from the VM frame monitor.
     """
     norm_region = _normalize_region(region)
+    if dirty_only:
+        params: dict[str, Any] = {
+            "since_seq": max(0, int(since_seq)),
+            "quality": max(20, min(int(quality), 100)),
+            "max_width": 0 if (ocr and max_width == 1280) else max(0, int(max_width)),
+        }
+        if norm_region is not None:
+            params["region"] = ",".join(str(v) for v in norm_region)
+        if grayscale:
+            params["grayscale"] = "true"
+        data = _request("GET", "/frame/dirty", params=params)
+        extra_dirty: dict[str, Any] = {
+            "dirty_only": True,
+            "frame_seq": data.get("frame_seq"),
+            "dirty_rect": data.get("dirty_rect"),
+        }
+        return _format_screenshot_output(
+            data,
+            extra_meta=extra_dirty,
+            ocr=ocr,
+            ocr_boxes=ocr_boxes,
+            include_image=include_image,
+        )
+
     data = _fetch_worker_screenshot(
         max_width=max_width,
         quality=quality,
@@ -481,6 +581,63 @@ def vm_screenshot(
     )
     return _format_screenshot_output(
         data,
+        ocr=ocr,
+        ocr_boxes=ocr_boxes,
+        include_image=include_image,
+    )
+
+
+@mcp.tool()
+def vm_wait_screen_change(
+    timeout_ms: int = 10000,
+    settle_ms: int = 250,
+    region: list[int] | None = None,
+    since_seq: int = 0,
+    ocr: bool = True,
+    ocr_boxes: bool = False,
+    include_image: bool = False,
+    quality: int = 88,
+    max_width: int = 0,
+    grayscale: bool = False,
+    ignore_clock: bool = True,
+) -> list[ImageContent | TextContent] | dict[str, Any]:
+    """Wait via Worker background dirty-rect monitor for the next real visual change, then run incremental host GPU OCR on ONLY the changed area."""
+    norm_region = _normalize_region(region)
+    res = wait_for_filtered_frame_change(
+        _request,
+        since_seq=since_seq,
+        timeout_ms=timeout_ms,
+        settle_ms=settle_ms,
+        region=norm_region,
+        include_image=bool(ocr or include_image),
+        quality=quality,
+        max_width=max_width,
+        grayscale=grayscale,
+        ignore_clock=ignore_clock,
+        base_timeout_sec=float(CONFIG.get("request_timeout_sec", 30)),
+    )
+    extra_meta: dict[str, Any] = {
+        "changed": bool(res.get("changed", False)),
+        "timed_out": bool(res.get("timed_out", False)),
+        "frame_seq": res.get("frame_seq"),
+        "since_seq": res.get("since_seq"),
+        "dirty_rect": res.get("dirty_rect"),
+        "changed_blocks": res.get("changed_blocks"),
+        "diff_ratio": res.get("diff_ratio"),
+        "ignored_noise_events": res.get("ignored_noise_events", 0),
+        "elapsed_ms": res.get("elapsed_ms"),
+    }
+    if not res.get("changed"):
+        return {
+            "ok": True,
+            "unchanged": True,
+            "screen_width": res.get("screen_width"),
+            "screen_height": res.get("screen_height"),
+            **extra_meta,
+        }
+    return _format_screenshot_output(
+        res,
+        extra_meta=extra_meta,
         ocr=ocr,
         ocr_boxes=ocr_boxes,
         include_image=include_image,
@@ -583,22 +740,68 @@ def _run_host_wait_text(action: dict[str, Any], default_region: list[int] | None
     timeout_ms = max(500, min(int(action.get("timeout_ms", 30000)), 90000))
     interval_ms = max(250, min(int(action.get("interval_ms", 1500)), 10000))
     required = bool(action.get("required", True))
+    explicit_event_driven = action.get("event_driven")
+    use_event_driven = (
+        bool(explicit_event_driven)
+        if explicit_event_driven is not None
+        else ("dirty_rect_wait" in _WORKER_CAPABILITIES)
+    )
 
     started = time.monotonic()
     deadline = started + timeout_ms / 1000.0
     polls = 0
     last_shot: dict[str, Any] | None = None
     last_ocr_text = ""
+    cursor_seq = 0
 
     while True:
-        shot = _fetch_worker_screenshot(
-            max_width=0,
-            quality=85,
-            grid=False,
-            norm_region=step_region,
-            grayscale=False,
-            skip_if_unchanged=(polls > 0),
-        )
+        shot: dict[str, Any]
+        if polls > 0 and use_event_driven:
+            rem_ms = int(round((deadline - time.monotonic()) * 1000))
+            if rem_ms <= 0:
+                shot = {"unchanged": True}
+            else:
+                try:
+                    ev = wait_for_filtered_frame_change(
+                        _request,
+                        since_seq=cursor_seq,
+                        timeout_ms=rem_ms,
+                        settle_ms=150,
+                        region=step_region,
+                        include_image=True,
+                        quality=88,
+                        max_width=0,
+                        base_timeout_sec=float(CONFIG.get("request_timeout_sec", 30)),
+                    )
+                    if ev.get("frame_seq"):
+                        cursor_seq = int(ev["frame_seq"])
+                    shot = ev if (ev.get("changed") and ev.get("image_base64")) else {"unchanged": True}
+                except Exception:
+                    use_event_driven = False
+                    shot = _fetch_worker_screenshot(
+                        max_width=0,
+                        quality=85,
+                        grid=False,
+                        norm_region=step_region,
+                        grayscale=False,
+                        skip_if_unchanged=True,
+                    )
+        else:
+            shot = _fetch_worker_screenshot(
+                max_width=0,
+                quality=85,
+                grid=False,
+                norm_region=step_region,
+                grayscale=False,
+                skip_if_unchanged=(polls > 0),
+            )
+            if polls == 0 and use_event_driven:
+                try:
+                    fstate = _request("GET", "/frame/state", timeout=HEALTH_PROBE_TIMEOUT)
+                    cursor_seq = int(fstate.get("frame_seq", 0) or 0)
+                except Exception:
+                    use_event_driven = False
+
         polls += 1
         if not shot.get("unchanged"):
             last_shot = shot
@@ -621,6 +824,7 @@ def _run_host_wait_text(action: dict[str, Any], default_region: list[int] | None
                         "matched_text": matched_text,
                         "ocr_text": last_ocr_text,
                         "polls": polls,
+                        "event_driven": use_event_driven,
                         "elapsed_ms": elapsed_ms,
                     },
                     last_shot,
@@ -637,14 +841,16 @@ def _run_host_wait_text(action: dict[str, Any], default_region: list[int] | None
                 "timed_out": True,
                 "ocr_text": last_ocr_text,
                 "polls": polls,
+                "event_driven": use_event_driven,
                 "elapsed_ms": elapsed_ms,
             }
             if required:
                 step_res["error"] = f"wait_text timed out after {timeout_ms}ms waiting for {contains or regex!r}"
             return step_res, last_shot
 
-        remaining = deadline - now
-        time.sleep(min(interval_ms / 1000.0, max(0.05, remaining)))
+        if not use_event_driven:
+            remaining = deadline - now
+            time.sleep(min(interval_ms / 1000.0, max(0.05, remaining)))
 
 
 def _run_host_click_text(action: dict[str, Any], default_region: list[int] | None, step_index: int) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -1349,7 +1555,233 @@ def vm_cdp_download(
 
 
 # ---------------------------------------------------------------------------
-# 6. Host Local Serial Port Tools (Direct COM Access Without VM Overhead)
+# 6. Generic Site Entrance Templates, Replay Cache Self-Healing & Fast-Brain GUI Goal
+# ---------------------------------------------------------------------------
+
+
+@mcp.tool()
+def vm_connect_site(
+    site_slug: str = "",
+    action: str = "connect",
+    template: str = "",
+    steps: list[dict[str, Any]] | None = None,
+    params: dict[str, Any] | None = None,
+    secrets: dict[str, str] | None = None,
+    channel: str = "",
+    notes: str = "",
+    dry_run: bool = False,
+    stop_on_keywords: list[str] | None = None,
+    confirm_dangerous: bool = False,
+) -> dict[str, Any]:
+    """Connect to a remote site via built-in generic entrance templates or sanitized replay cache with Fail-Safe & self-healing fallback.
+
+    action:
+    - list_templates: list built-in parameterized entrance templates (web_portal, vpn_client, rdp_mstsc, remote_desktop)
+    - inspect: inspect cached sanitized replay playbook for site_slug
+    - record: sanitize (strip plaintext secrets to {{secret:*}}) and save verified connection steps for 2-5s 0-Token replay
+    - clear_cache: delete cached replay playbook for site_slug
+    - connect: replay cached playbook (if present) or execute built-in template/steps; halts on 2FA/kick/lock prompts or falls back cleanly to main Agent if UI changed
+    """
+    act = str(action or "connect").strip().lower()
+    if act not in SUPPORTED_CONNECT_SITE_ACTIONS:
+        raise ValueError(
+            f"Unsupported vm_connect_site action: {action!r}. Expected one of {sorted(SUPPORTED_CONNECT_SITE_ACTIONS)}"
+        )
+
+    if act == "list_templates":
+        return {"ok": True, "templates": list_builtin_templates()}
+
+    if act == "inspect":
+        cached = _PLAYBOOK_STORE.load(site_slug)
+        return {"ok": True, "found": cached is not None, "playbook": cached}
+
+    if act == "clear_cache":
+        removed = _PLAYBOOK_STORE.clear(site_slug)
+        return {"ok": True, "site_slug": site_slug, "removed": removed}
+
+    if act == "record":
+        steps_to_save = list(steps or [])
+        if not steps_to_save and template:
+            steps_to_save = build_template_steps(template, params=params)
+        if not steps_to_save:
+            raise ValueError("action='record' requires either 'steps' or 'template'")
+        saved = _PLAYBOOK_STORE.save(
+            site_slug,
+            steps=steps_to_save,
+            template=template,
+            channel=channel,
+            default_params=params,
+            secrets=secrets,
+            notes=notes,
+        )
+        return {"ok": True, "action": "record", "playbook": saved}
+
+    # action == "connect"
+    cached = _PLAYBOOK_STORE.load(site_slug) if not steps else None
+    merged_params: dict[str, Any] = {}
+    source = "inline_steps"
+    resolved_template = template
+    resolved_channel = channel
+    exec_steps: list[dict[str, Any]]
+
+    if steps:
+        exec_steps = list(steps)
+        merged_params.update(params or {})
+    elif cached is not None and not template:
+        exec_steps = list(cached.get("steps") or [])
+        merged_params.update(cached.get("default_params") or {})
+        merged_params.update(params or {})
+        resolved_template = str(cached.get("template", "") or "")
+        resolved_channel = channel or str(cached.get("channel", "") or "")
+        source = "replay_cache"
+    elif template:
+        exec_steps = build_template_steps(template, params=params)
+        merged_params.update(params or {})
+        source = f"template:{template.strip().lower()}"
+    else:
+        return {
+            "ok": False,
+            "status": "no_playbook_found",
+            "site_slug": site_slug,
+            "available_templates": sorted(list_builtin_templates().keys()),
+            "instruction": "No cached replay found for this site_slug. Pass template='web_portal'|'vpn_client'|'rdp_mstsc'|'remote_desktop' with params, or connect once with CDP/OCR and call vm_connect_site(action='record', ...).",
+        }
+
+    def _ocr_shot(region: list[int] | None = None) -> dict[str, Any]:
+        res_shot = vm_screenshot(
+            max_width=0,
+            quality=85,
+            region=region,
+            ocr=True,
+            ocr_boxes=False,
+            include_image=False,
+        )
+        return res_shot if isinstance(res_shot, dict) else {}
+
+    result = execute_site_playbook(
+        site_slug=site_slug,
+        steps=exec_steps,
+        source=source,
+        template=resolved_template,
+        channel=resolved_channel,
+        params=merged_params,
+        secrets=secrets,
+        dry_run=dry_run,
+        stop_on_keywords=stop_on_keywords,
+        confirm_dangerous=confirm_dangerous,
+        cdp_launch_fn=vm_cdp_launch,
+        cdp_act_fn=vm_cdp_act,
+        cdp_inspect_fn=vm_cdp_inspect,
+        act_batch_fn=vm_act_batch,
+        focus_window_fn=vm_focus_window,
+        screenshot_ocr_fn=_ocr_shot,
+        session_state_fn=vm_session_state,
+        exec_shell_fn=vm_exec_shell,
+    )
+    if result.get("ok") and not dry_run and source == "replay_cache":
+        try:
+            _PLAYBOOK_STORE.mark_success(site_slug)
+        except Exception:
+            pass
+    return result
+
+
+@mcp.tool()
+def vm_run_gui_goal(
+    goal: str,
+    max_steps: int = 12,
+    timeout_sec: int = 60,
+    allowed_region: list[int] | None = None,
+    stop_on_keywords: list[str] | None = None,
+    settle_ms: int = 300,
+    confirm_dangerous: bool = False,
+) -> dict[str, Any]:
+    """Delegate a bounded, icon-heavy or unfamiliar native GUI subtask to a pluggable event-driven sliding-window fast-brain executor.
+
+    Opt-in via config.json `fast_brain` section (disabled by default; refuses non-local endpoints unless `allow_external_hosts=true`).
+    Never leaks raw images into the main Agent context; enforces allowed_region, safety.py, and Fail-Safe keyword circuit breakers.
+    """
+    norm_region = _normalize_region(allowed_region)
+    fb_cfg = FastBrainConfig.from_dict(CONFIG.get("fast_brain"))
+
+    def _capture_frame(region: list[int] | None = None) -> dict[str, Any]:
+        return _fetch_worker_screenshot(
+            max_width=1280,
+            quality=80,
+            grid=False,
+            norm_region=region,
+            grayscale=False,
+            skip_if_unchanged=False,
+        )
+
+    def _wait_change(
+        since_seq: int = 0,
+        timeout_ms: int = 4000,
+        settle_ms: int = 300,
+        region: list[int] | None = None,
+    ) -> dict[str, Any]:
+        try:
+            return wait_for_filtered_frame_change(
+                _request,
+                since_seq=since_seq,
+                timeout_ms=timeout_ms,
+                settle_ms=settle_ms,
+                region=region,
+                include_image=True,
+                quality=80,
+                max_width=1280,
+                base_timeout_sec=float(CONFIG.get("request_timeout_sec", 30)),
+            )
+        except Exception:
+            time.sleep(min(0.6, settle_ms / 1000.0))
+            return {"changed": False, "unchanged": True}
+
+    def _exec_primitive(action: dict[str, Any]) -> dict[str, Any]:
+        act = action["action"]
+        if act == "click":
+            return vm_click(int(action["x"]), int(action["y"]), button="left", clicks=1)
+        if act == "double_click":
+            return vm_click(int(action["x"]), int(action["y"]), button="left", clicks=2)
+        if act == "right_click":
+            return vm_click(int(action["x"]), int(action["y"]), button="right", clicks=1)
+        if act == "move":
+            return vm_move(int(action["x"]), int(action["y"]))
+        if act == "scroll":
+            return vm_scroll(int(action.get("delta", -120)), int(action.get("x", -1)), int(action.get("y", -1)))
+        if act == "type":
+            return vm_type_text(str(action.get("text", "")), press_enter=bool(action.get("press_enter", False)))
+        if act == "paste":
+            return vm_paste_text(
+                str(action.get("text", "")),
+                press_enter=bool(action.get("press_enter", False)),
+                confirm_dangerous=confirm_dangerous,
+            )
+        if act == "hotkey":
+            return vm_hotkey([str(k) for k in (action.get("keys") or [])])
+        if act == "wait":
+            ms = max(50, min(int(action.get("ms", 500)), 5000))
+            time.sleep(ms / 1000.0)
+            return {"ok": True, "slept_ms": ms}
+        raise ValueError(f"Unsupported primitive action: {act!r}")
+
+    return run_gui_goal(
+        goal=goal,
+        cfg=fb_cfg,
+        max_steps=max_steps,
+        timeout_sec=timeout_sec,
+        allowed_region=norm_region,
+        stop_on_keywords=stop_on_keywords,
+        settle_ms=settle_ms,
+        confirm_dangerous=confirm_dangerous,
+        capture_frame_fn=_capture_frame,
+        wait_change_fn=_wait_change,
+        ocr_fn=recognize_screenshot_data,
+        execute_primitive_fn=_exec_primitive,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 7. Host Local Serial Port Tools (Direct COM Access Without VM Overhead)
 # ---------------------------------------------------------------------------
 
 

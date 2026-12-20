@@ -1,5 +1,6 @@
-# Local config & sensitive site docs
+# Local config, replay playbook cache & sensitive site docs
 config.json
+.cache/
 sites/*
 !sites/_template.md
 scripts/
