@@ -26,6 +26,9 @@ from .frame_stream import dispatch_frame_event, is_ignorable_dirty_rect
 from .site_connect import detect_fail_safe_triggers
 
 DEFAULT_LIVE_LOG_DIR = Path(__file__).resolve().parents[3] / ".cache" / "live_logs"
+DEFAULT_LOG_MAX_AGE_DAYS = 7.0
+DEFAULT_LOG_MAX_FILES = 50
+DEFAULT_LOG_MAX_BYTES = 5 * 1024 * 1024  # 5 MiB per session log file
 
 # Extra connection/session-drop & security-interception triggers for background sentinel
 SENTINEL_EXTRA_KEYWORDS: tuple[str, ...] = (
@@ -214,6 +217,9 @@ class LiveFrameMonitor:
         fetch_dirty_fn: Callable[..., dict[str, Any]],
         ocr_fn: Callable[[dict[str, Any]], dict[str, Any]],
         log_dir: Path | None = None,
+        log_max_age_days: float = DEFAULT_LOG_MAX_AGE_DAYS,
+        log_max_files: int = DEFAULT_LOG_MAX_FILES,
+        log_max_bytes: int = DEFAULT_LOG_MAX_BYTES,
     ) -> None:
         self._base_url_fn = base_url_fn
         self._headers_fn = headers_fn
@@ -221,6 +227,9 @@ class LiveFrameMonitor:
         self._ocr_fn = ocr_fn
         env_log_dir = os.environ.get("REMOTE_CUA_LIVE_LOG_DIR", "").strip()
         self._log_dir = Path(log_dir) if log_dir is not None else (Path(env_log_dir) if env_log_dir else DEFAULT_LIVE_LOG_DIR)
+        self._log_max_age_days = max(0.0, float(log_max_age_days))
+        self._log_max_files = max(1, int(log_max_files))
+        self._log_max_bytes = max(256, int(log_max_bytes))
 
         self._lock = threading.RLock()
         self._stop_event = threading.Event()
@@ -257,6 +266,9 @@ class LiveFrameMonitor:
         self._log_prev_frame_lines: list[str] = []
         self._log_lines_buffer: deque[str] = deque(maxlen=2000)
         self._log_total_lines_written: int = 0
+        self._log_bytes_written: int = 0
+        self._log_file_capped: bool = False
+        self._log_last_pruned_files: int = 0
 
         # Opt-in Background Disconnect / Anomaly Sentinel state
         self._sentinel_active: bool = False
@@ -478,6 +490,53 @@ class LiveFrameMonitor:
     # Opt-in Consumer 1: Live Terminal Incremental OCR Log
     # ------------------------------------------------------------------
 
+    def _prune_old_logs(self, *, keep_path: Path | None = None, now_epoch: float | None = None) -> int:
+        """Remove expired (> max_age_days) and excess (> max_files) .log files in _log_dir."""
+        if not self._log_dir.exists() or not self._log_dir.is_dir():
+            return 0
+        now_ts = time.time() if now_epoch is None else float(now_epoch)
+        cutoff_ts = now_ts - self._log_max_age_days * 86400.0 if self._log_max_age_days > 0 else None
+        keep_resolved = keep_path.resolve() if keep_path is not None else None
+
+        candidates: list[tuple[float, Path]] = []
+        pruned = 0
+        try:
+            entries = list(self._log_dir.iterdir())
+        except OSError:
+            return 0
+
+        for p in entries:
+            if not p.is_file() or p.suffix.lower() != ".log":
+                continue
+            try:
+                p_resolved = p.resolve()
+                mtime = p.stat().st_mtime
+            except OSError:
+                continue
+            if keep_resolved is not None and p_resolved == keep_resolved:
+                continue
+            if cutoff_ts is not None and mtime < cutoff_ts:
+                try:
+                    p.unlink()
+                    pruned += 1
+                except OSError:
+                    pass
+                continue
+            candidates.append((mtime, p))
+
+        # Keep at most _log_max_files total (including keep_path if present)
+        max_others = max(0, self._log_max_files - (1 if keep_resolved is not None else 0))
+        if len(candidates) > max_others:
+            candidates.sort(key=lambda item: (item[0], item[1].name), reverse=True)
+            for _, old_p in candidates[max_others:]:
+                try:
+                    old_p.unlink()
+                    pruned += 1
+                except OSError:
+                    pass
+
+        return pruned
+
     def start_live_ocr_log(
         self,
         *,
@@ -497,13 +556,16 @@ class LiveFrameMonitor:
         now_mono = time.monotonic()
         expires_mono = now_mono + ttl * 60.0
         expires_utc = datetime.fromtimestamp(time.time() + ttl * 60.0, tz=timezone.utc).isoformat()
-        stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+        now_dt = datetime.now(timezone.utc)
+        stamp = now_dt.strftime("%Y%m%d_%H%M%S") + f"_{now_dt.microsecond // 1000:03d}"
         safe_prefix = _SAFE_NAME_RE.sub("_", str(session_name or "terminal").strip()).strip("_") or "terminal"
         session_id = f"{safe_prefix}_{stamp}"
 
         self._log_dir.mkdir(parents=True, exist_ok=True)
         log_path = self._log_dir / f"{session_id}.log"
-        log_path.write_text(f"# CUA Live OCR Log started at {_utc_now_iso()} region={region}\n", encoding="utf-8")
+        header = f"# CUA Live OCR Log started at {_utc_now_iso()} region={region}\n"
+        log_path.write_text(header, encoding="utf-8")
+        pruned_count = self._prune_old_logs(keep_path=log_path)
 
         with self._lock:
             self._log_active = True
@@ -524,6 +586,9 @@ class LiveFrameMonitor:
             self._log_prev_frame_lines = []
             self._log_lines_buffer.clear()
             self._log_total_lines_written = 0
+            self._log_bytes_written = len(header.encode("utf-8"))
+            self._log_file_capped = False
+            self._log_last_pruned_files = pruned_count
 
         if start_stream:
             self.ensure_stream_running()
@@ -555,11 +620,20 @@ class LiveFrameMonitor:
                 for ln in new_lines:
                     self._log_lines_buffer.append(ln)
                 self._log_total_lines_written += len(new_lines)
-                if self._log_path is not None:
+                if self._log_path is not None and not self._log_file_capped:
+                    chunk = "".join(ln + "\n" for ln in new_lines)
+                    chunk_bytes = len(chunk.encode("utf-8"))
                     try:
-                        with self._log_path.open("a", encoding="utf-8") as fh:
-                            for ln in new_lines:
-                                fh.write(ln + "\n")
+                        if self._log_bytes_written + chunk_bytes <= self._log_max_bytes:
+                            with self._log_path.open("a", encoding="utf-8") as fh:
+                                fh.write(chunk)
+                            self._log_bytes_written += chunk_bytes
+                        else:
+                            cap_note = "# [CUA] Log file size cap reached; continuing in-memory ring buffer only.\n"
+                            with self._log_path.open("a", encoding="utf-8") as fh:
+                                fh.write(cap_note)
+                            self._log_bytes_written += len(cap_note.encode("utf-8"))
+                            self._log_file_capped = True
                     except OSError:
                         pass
 
@@ -611,6 +685,9 @@ class LiveFrameMonitor:
                 "remaining_sec": rem_sec,
                 "ocr_runs": self._log_ocr_runs,
                 "total_lines": self._log_total_lines_written,
+                "bytes_written": self._log_bytes_written,
+                "file_capped": self._log_file_capped,
+                "pruned_old_logs": self._log_last_pruned_files,
                 "stop_matched": self._log_stop_matched,
                 "matched_text": self._log_matched_text,
                 "sse_connected": self._sse_connected,

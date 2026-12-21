@@ -382,3 +382,81 @@ def test_wait_text_reuses_sse_seq_skipping_frame_state_probe_and_mcp_tools_work(
         server.vm_sentinel(action="invalid")
     assert server.vm_live_ocr_log(action="status")["active"] is False
     assert server.vm_sentinel(action="status")["active"] is False
+
+
+def test_live_ocr_log_prunes_expired_and_excess_files_and_enforces_size_cap(tmp_path: Path) -> None:
+    import os
+
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    now_ts = time.time()
+
+    # 1. Create 1 expired log (10 days old) + 4 recent logs + 1 unrelated non-.log file
+    expired_log = log_dir / "old_expired.log"
+    expired_log.write_text("expired\n", encoding="utf-8")
+    os.utime(expired_log, (now_ts - 10 * 86400, now_ts - 10 * 86400))
+
+    recent_logs: list[Path] = []
+    for idx in range(4):
+        p = log_dir / f"recent_{idx}.log"
+        p.write_text(f"recent {idx}\n", encoding="utf-8")
+        t = now_ts - (400 - idx * 60)  # recent_0 is oldest, recent_3 is newest
+        os.utime(p, (t, t))
+        recent_logs.append(p)
+
+    unrelated = log_dir / "keep_me.txt"
+    unrelated.write_text("not a log", encoding="utf-8")
+
+    # Configure max_age_days=7, max_files=3, max_bytes=300
+    step_texts = [
+        "line_1_" + ("A" * 120),
+        "line_2_" + ("B" * 240),
+        "line_3_after_cap_still_in_memory",
+    ]
+    call_idx = 0
+
+    def fake_ocr(shot: dict[str, Any]) -> dict[str, Any]:
+        nonlocal call_idx
+        txt = step_texts[call_idx]
+        call_idx += 1
+        return {"ocr_text": txt}
+
+    mon = live_monitor.LiveFrameMonitor(
+        base_url_fn=lambda: "http://127.0.0.1:18765",
+        headers_fn=lambda: {},
+        fetch_dirty_fn=lambda **kw: {"image_base64": "IMG", "screen_width": 1920, "screen_height": 1080},
+        ocr_fn=fake_ocr,
+        log_dir=log_dir,
+        log_max_age_days=7.0,
+        log_max_files=3,
+        log_max_bytes=300,
+    )
+
+    st = mon.start_live_ocr_log(region=[0, 0, 800, 600], min_interval_ms=500, session_name="cap_test", start_stream=False)
+    # Expired (1) + oldest 2 recent logs (4 recent + 1 new = 5 > max 3 -> prune 2) = 3 pruned total
+    assert st["pruned_old_logs"] == 3
+    assert not expired_log.exists()
+    assert not recent_logs[0].exists()
+    assert not recent_logs[1].exists()
+    assert recent_logs[2].exists()
+    assert recent_logs[3].exists()
+    assert unrelated.exists()
+    assert len(list(log_dir.glob("*.log"))) == 3
+
+    # 2. Write lines exceeding 300-byte disk cap -> file caps cleanly while in-memory buffer keeps all lines
+    for i in range(3):
+        mon.process_frame_event(
+            {"frame_seq": i + 1, "dirty_rect": [10, 10, 300, 100], "screen_width": 1920, "screen_height": 1080},
+            now=100.0 + i * 2.0,
+        )
+
+    read_res = mon.read_live_ocr_log(tail_lines=50)
+    assert read_res["file_capped"] is True
+    assert "line_1_" in read_res["content"]
+    assert "line_2_" in read_res["content"]
+    assert "line_3_after_cap_still_in_memory" in read_res["content"]
+
+    disk_text = Path(read_res["log_path"]).read_text(encoding="utf-8")
+    assert "line_1_" in disk_text
+    assert "Log file size cap reached" in disk_text
+    assert "line_3_after_cap_still_in_memory" not in disk_text
