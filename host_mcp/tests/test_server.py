@@ -645,10 +645,10 @@ def test_vm_cdp_set_files_validation_and_forwarding(monkeypatch: pytest.MonkeyPa
 # ---------------------------------------------------------------------------
 
 
-def test_v04_all_37_tools_registered() -> None:
+def test_v04_all_39_tools_registered() -> None:
     tools = server.mcp._tool_manager.list_tools()
     names = {t.name for t in tools}
-    assert len(names) == 37
+    assert len(names) == 39
     for expected in (
         "vm_cdp_download",
         "vm_keepalive",
@@ -656,6 +656,8 @@ def test_v04_all_37_tools_registered() -> None:
         "vm_wait_screen_change",
         "vm_connect_site",
         "vm_run_gui_goal",
+        "vm_live_ocr_log",
+        "vm_sentinel",
     ):
         assert expected in names
 

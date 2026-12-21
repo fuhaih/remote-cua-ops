@@ -2109,6 +2109,81 @@ public static class NativeOps
         return res;
     }
 
+    public static Dictionary<string, object> WaitForFrameMetaEvent(
+        long sinceSeq,
+        int timeoutMs,
+        int[] watchRegion,
+        bool ignoreClock,
+        bool ignoreCursorNoise)
+    {
+        if (!_frameMonitorRunning)
+        {
+            StartFrameMonitor(_frameActiveFps, _frameIdleFps, _frameIdleAfterMs);
+        }
+        // Intentionally do NOT call TouchFrameActivity() here so passive SSE subscribers
+        // allow FrameMonitorLoop to drop to idle_fps (2 FPS) when the VM is idle.
+
+        int tMs = Math.Max(100, Math.Min(30000, timeoutMs));
+        Stopwatch sw = Stopwatch.StartNew();
+
+        long baseSeq = sinceSeq;
+        bool changed = false;
+        int[] mergedDirty = null;
+        int changedBlocks = 0;
+        double diffRatio = 0.0;
+        int skippedNoiseCount = 0;
+        long finalSeq = 0;
+        int snapW = 0;
+        int snapH = 0;
+
+        lock (FrameMonitorLock)
+        {
+            if (baseSeq <= 0) baseSeq = _frameSeq;
+
+            while (true)
+            {
+                int cb;
+                double dr;
+                int skippedNoise;
+                long matchedSeq;
+                int[] dirty = GetMergedDirtyRectLocked(baseSeq, watchRegion, ignoreClock, ignoreCursorNoise, out cb, out dr, out skippedNoise, out matchedSeq);
+                skippedNoiseCount = skippedNoise;
+                if (dirty != null)
+                {
+                    changed = true;
+                    mergedDirty = dirty;
+                    changedBlocks = cb;
+                    diffRatio = dr;
+                    break;
+                }
+                long rem = tMs - sw.ElapsedMilliseconds;
+                if (rem <= 0)
+                {
+                    break;
+                }
+                Monitor.Wait(FrameMonitorLock, (int)Math.Min(rem, 500));
+            }
+
+            finalSeq = _frameSeq;
+            snapW = _lastFrameW;
+            snapH = _lastFrameH;
+        }
+
+        var res = new Dictionary<string, object>();
+        res["ok"] = true;
+        res["changed"] = changed;
+        res["frame_seq"] = finalSeq;
+        res["since_seq"] = baseSeq;
+        res["screen_width"] = snapW;
+        res["screen_height"] = snapH;
+        res["dirty_rect"] = mergedDirty;
+        res["changed_blocks"] = changedBlocks;
+        res["diff_ratio"] = Math.Round(diffRatio, 6);
+        res["worker_ignored_noise_events"] = skippedNoiseCount;
+        res["utc"] = DateTime.UtcNow.ToString("o");
+        return res;
+    }
+
     public static Dictionary<string, object> CaptureDirtyRegion(
         long sinceSeq,
         int[] fallbackRegion,
@@ -4388,6 +4463,8 @@ public static class WorkerHttpHost
     private static string _workerVersion = "0.4.0";
     private static readonly object SessionStateLock = new object();
     private static string _sessionStateJsonCache = null;
+    private static int _activeSseClients = 0;
+    private const int MaxSseClients = 4;
 
     private static readonly string[] Capabilities = new string[]
     {
@@ -4405,7 +4482,8 @@ public static class WorkerHttpHost
         "frame_monitor",
         "dirty_rect_wait",
         "dirty_rect_noise_filter",
-        "frame_coalesce_cap"
+        "frame_coalesce_cap",
+        "frame_stream_sse"
     };
 
     private static JavaScriptSerializer CreateSerializer()
@@ -4456,6 +4534,90 @@ public static class WorkerHttpHost
             int.Parse(parts[2].Trim()),
             int.Parse(parts[3].Trim())
         };
+    }
+
+    private static void WriteSseChunk(Stream output, string text)
+    {
+        byte[] bytes = Encoding.UTF8.GetBytes(text);
+        output.Write(bytes, 0, bytes.Length);
+        output.Flush();
+    }
+
+    private static void ServeFrameSseStream(
+        HttpListenerResponse res,
+        long sinceSeq,
+        int minPushMs,
+        int heartbeatMs,
+        int[] region,
+        bool ignoreClock,
+        bool ignoreCursorNoise)
+    {
+        try
+        {
+            res.StatusCode = 200;
+            res.KeepAlive = true;
+            res.SendChunked = true;
+            res.ContentType = "text/event-stream; charset=utf-8";
+            res.Headers["Cache-Control"] = "no-cache";
+            res.Headers["X-Accel-Buffering"] = "no";
+
+            var ser = CreateSerializer();
+            Stream output = res.OutputStream;
+            var initState = NativeOps.GetFrameState();
+            long cursorSeq = sinceSeq > 0 ? sinceSeq : Convert.ToInt64(initState["frame_seq"]);
+
+            var readyPayload = new Dictionary<string, object>();
+            readyPayload["ok"] = true;
+            readyPayload["frame_seq"] = cursorSeq;
+            readyPayload["screen_width"] = initState["screen_width"];
+            readyPayload["screen_height"] = initState["screen_height"];
+            readyPayload["min_push_ms"] = minPushMs;
+            readyPayload["utc"] = DateTime.UtcNow.ToString("o");
+            WriteSseChunk(output, "event: ready\ndata: " + ser.Serialize(readyPayload) + "\n\n");
+
+            Stopwatch heartbeatSw = Stopwatch.StartNew();
+            Stopwatch pushSw = Stopwatch.StartNew();
+            bool pushedOnce = false;
+
+            while (_running)
+            {
+                if (pushedOnce && pushSw.ElapsedMilliseconds < minPushMs)
+                {
+                    int sleepMs = (int)Math.Min(minPushMs - pushSw.ElapsedMilliseconds, 500);
+                    if (sleepMs > 0) Thread.Sleep(sleepMs);
+                    continue;
+                }
+
+                int sliceMs = Math.Min(heartbeatMs, 2000);
+                var ev = NativeOps.WaitForFrameMetaEvent(cursorSeq, sliceMs, region, ignoreClock, ignoreCursorNoise);
+                bool changed = ev.ContainsKey("changed") && Convert.ToBoolean(ev["changed"]);
+                long newSeq = ev.ContainsKey("frame_seq") ? Convert.ToInt64(ev["frame_seq"]) : cursorSeq;
+
+                if (changed)
+                {
+                    cursorSeq = Math.Max(cursorSeq + 1, newSeq);
+                    WriteSseChunk(output, "id: " + cursorSeq.ToString() + "\nevent: frame_change\ndata: " + ser.Serialize(ev) + "\n\n");
+                    heartbeatSw.Restart();
+                    pushSw.Restart();
+                    pushedOnce = true;
+                }
+                else if (heartbeatSw.ElapsedMilliseconds >= heartbeatMs)
+                {
+                    WriteSseChunk(output, ": ping " + DateTime.UtcNow.ToString("o") + "\n\n");
+                    heartbeatSw.Restart();
+                }
+            }
+        }
+        catch
+        {
+            // Client disconnected or listener stopping
+        }
+        finally
+        {
+            Interlocked.Decrement(ref _activeSseClients);
+            try { res.OutputStream.Close(); } catch { }
+            try { res.Close(); } catch { }
+        }
     }
 
     public static void SendRawJson(HttpListenerResponse res, int statusCode, string json)
@@ -4614,6 +4776,34 @@ public static class WorkerHttpHost
                     bool grayscale = ParseBool(req.QueryString["grayscale"]);
                     var dirtyRes = NativeOps.CaptureDirtyRegion(sinceSeq, region, quality, maxWidth, grayscale);
                     SendJson(res, 200, dirtyRes);
+                    return;
+                }
+                if (path == "/frame/stream")
+                {
+                    if (Interlocked.Increment(ref _activeSseClients) > MaxSseClients)
+                    {
+                        Interlocked.Decrement(ref _activeSseClients);
+                        var busyErr = new Dictionary<string, object>();
+                        busyErr["ok"] = false;
+                        busyErr["error"] = "Too many active /frame/stream SSE subscribers (max " + MaxSseClients.ToString() + ")";
+                        SendJson(res, 429, busyErr);
+                        return;
+                    }
+
+                    long sinceSeq = ParseLong(req.QueryString["since_seq"], 0L);
+                    int minPushMs = Math.Max(100, Math.Min(5000, ParseInt(req.QueryString["min_push_ms"], 250)));
+                    int heartbeatMs = Math.Max(2000, Math.Min(60000, ParseInt(req.QueryString["heartbeat_ms"], 15000)));
+                    int[] region = ParseRegion(req.QueryString["region"]);
+                    bool ignoreClock = string.IsNullOrWhiteSpace(req.QueryString["ignore_clock"]) ? true : ParseBool(req.QueryString["ignore_clock"]);
+                    bool ignoreCursorNoise = string.IsNullOrWhiteSpace(req.QueryString["ignore_cursor_noise"]) ? true : ParseBool(req.QueryString["ignore_cursor_noise"]);
+
+                    Thread sseThread = new Thread(() =>
+                    {
+                        ServeFrameSseStream(res, sinceSeq, minPushMs, heartbeatMs, region, ignoreClock, ignoreCursorNoise);
+                    });
+                    sseThread.IsBackground = true;
+                    sseThread.Name = "CuaFrameSse";
+                    sseThread.Start();
                     return;
                 }
                 if (path == "/keepalive")
@@ -4917,7 +5107,8 @@ try {
                     "frame_monitor",
                     "dirty_rect_wait",
                     "dirty_rect_noise_filter",
-                    "frame_coalesce_cap"
+                    "frame_coalesce_cap",
+                    "frame_stream_sse"
                 )
                 $info["keepalive"] = [NativeOps]::GetKeepAliveStatus()
                 $info["frame_monitor"] = [NativeOps]::GetFrameState()

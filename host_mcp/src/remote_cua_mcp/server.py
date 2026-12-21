@@ -21,6 +21,7 @@ from .frame_stream import (
     unregister_frame_hook,
     wait_for_filtered_frame_change,
 )
+from .live_monitor import LiveFrameMonitor
 from .ocr_engine import (
     configure_ocr,
     get_ocr_runtime_info,
@@ -105,10 +106,25 @@ SUPPORTED_CONNECT_SITE_ACTIONS = {
     "clear_cache",
 }
 
+SUPPORTED_LIVE_OCR_LOG_ACTIONS = {
+    "start",
+    "read",
+    "stop",
+    "status",
+}
+
+SUPPORTED_SENTINEL_ACTIONS = {
+    "start",
+    "status",
+    "stop",
+    "ack",
+}
+
 _HTTP_CLIENT_LOCK = threading.Lock()
 _HTTP_CLIENT: httpx.Client | None = None
 _WORKER_CAPABILITIES: set[str] = set()
 _PLAYBOOK_STORE = PlaybookStore()
+_LIVE_MONITOR: LiveFrameMonitor | None = None
 
 
 def _validate_cdp_port(cdp_port: int) -> int:
@@ -328,6 +344,54 @@ def _screenshot_to_content(data: dict[str, Any], extra_meta: dict[str, Any] | No
     return res
 
 
+def _fetch_for_live_monitor(
+    *,
+    since_seq: int = 0,
+    region: list[int] | None = None,
+    full_region: bool = False,
+) -> dict[str, Any]:
+    norm_region = _normalize_region(region)
+    if full_region:
+        return _fetch_worker_screenshot(
+            max_width=0,
+            quality=88,
+            grid=False,
+            norm_region=norm_region,
+            grayscale=False,
+            skip_if_unchanged=False,
+        )
+    params: dict[str, Any] = {
+        "since_seq": max(0, int(since_seq)),
+        "quality": 85,
+        "max_width": 0,
+    }
+    if norm_region is not None:
+        params["region"] = ",".join(str(v) for v in norm_region)
+    return _request("GET", "/frame/dirty", params=params)
+
+
+def _get_live_monitor() -> LiveFrameMonitor:
+    global _LIVE_MONITOR
+    if _LIVE_MONITOR is None:
+        _LIVE_MONITOR = LiveFrameMonitor(
+            base_url_fn=_worker_base_url,
+            headers_fn=_headers,
+            fetch_dirty_fn=_fetch_for_live_monitor,
+            ocr_fn=recognize_screenshot_data,
+        )
+    return _LIVE_MONITOR
+
+
+def _reset_live_monitor() -> None:
+    global _LIVE_MONITOR
+    if _LIVE_MONITOR is not None:
+        try:
+            _LIVE_MONITOR.stop_all()
+        except Exception:
+            pass
+    _LIVE_MONITOR = None
+
+
 # ---------------------------------------------------------------------------
 # 1. VM Lifecycle, Drift Check, Keepalive & Session State Tools
 # ---------------------------------------------------------------------------
@@ -404,6 +468,8 @@ def vm_status() -> dict[str, Any]:
         if isinstance(caps, list):
             _WORKER_CAPABILITIES.clear()
             _WORKER_CAPABILITIES.update(str(c) for c in caps)
+            if "frame_stream_sse" in _WORKER_CAPABILITIES:
+                _get_live_monitor().ensure_stream_running()
         if "script_sha256" in worker_health:
             local_sha = _compute_local_worker_sha256()
             remote_sha = str(worker_health.get("script_sha256") or "").strip().lower()
@@ -413,6 +479,7 @@ def vm_status() -> dict[str, Any]:
     result["ocr_runtime"] = get_ocr_runtime_info()
     result["fast_brain_enabled"] = FastBrainConfig.from_dict(CONFIG.get("fast_brain")).enabled
     result["frame_hooks"] = list_frame_hooks()
+    result["live_monitor"] = _get_live_monitor().get_summary_for_status()
     return result
 
 
@@ -435,6 +502,7 @@ def vm_start_nogui() -> dict[str, Any]:
 @mcp.tool()
 def vm_suspend() -> dict[str, Any]:
     """Suspend the VM to free host RAM while preserving all open VPN/mstsc/Xshell sessions."""
+    _get_live_monitor().stop_all()
     try:
         _request("POST", "/keepalive", json_body={"enabled": False}, timeout=HEALTH_PROBE_TIMEOUT)
     except Exception:
@@ -823,11 +891,15 @@ def _run_host_wait_text(action: dict[str, Any], default_region: list[int] | None
                 skip_if_unchanged=(polls > 0),
             )
             if polls == 0 and use_event_driven:
-                try:
-                    fstate = _request("GET", "/frame/state", timeout=HEALTH_PROBE_TIMEOUT)
-                    cursor_seq = int(fstate.get("frame_seq", 0) or 0)
-                except Exception:
-                    use_event_driven = False
+                sse_seq = _get_live_monitor().get_latest_frame_seq()
+                if sse_seq > 0:
+                    cursor_seq = sse_seq
+                else:
+                    try:
+                        fstate = _request("GET", "/frame/state", timeout=HEALTH_PROBE_TIMEOUT)
+                        cursor_seq = int(fstate.get("frame_seq", 0) or 0)
+                    except Exception:
+                        use_event_driven = False
 
         polls += 1
         if not shot.get("unchanged"):
@@ -1806,6 +1878,97 @@ def vm_run_gui_goal(
         wait_change_fn=_wait_change,
         ocr_fn=recognize_screenshot_data,
         execute_primitive_fn=_exec_primitive,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 6b. Silent SSE Frame Stream Consumers: Live Terminal OCR Log & Sentinel
+# ---------------------------------------------------------------------------
+
+
+@mcp.tool()
+def vm_live_ocr_log(
+    action: str = "status",
+    region: list[int] | None = None,
+    ttl_minutes: int = 15,
+    min_interval_ms: int = 1000,
+    stop_on_contains: str = "",
+    stop_on_regex: str = "",
+    auto_stop_on_match: bool = True,
+    session_name: str = "",
+    tail_lines: int = 120,
+) -> dict[str, Any]:
+    """Opt-in incremental local GPU OCR logger for <canvas>/one-way-clipboard terminals over passive SSE metadata stream.
+
+    action:
+    - start: start region-bound rate-limited (<= 1/s default) deduplicated OCR logging with auto-expiring TTL
+    - read: read the last tail_lines of deduplicated plain-text terminal output (0 screenshots, 0 LLM calls during capture)
+    - stop: stop logging and return final summary + tail_lines
+    - status: inspect active state, remaining TTL, OCR runs, and stop_matched flag
+    """
+    act = str(action or "status").strip().lower()
+    if act not in SUPPORTED_LIVE_OCR_LOG_ACTIONS:
+        raise ValueError(
+            f"Unsupported vm_live_ocr_log action: {action!r}. Expected one of {sorted(SUPPORTED_LIVE_OCR_LOG_ACTIONS)}"
+        )
+    mon = _get_live_monitor()
+    if act == "status":
+        return mon.get_live_ocr_log_status()
+    if act == "read":
+        return mon.read_live_ocr_log(tail_lines=tail_lines)
+    if act == "stop":
+        return mon.stop_live_ocr_log(tail_lines=tail_lines)
+    norm_region = _normalize_region(region)
+    return mon.start_live_ocr_log(
+        region=norm_region,
+        ttl_minutes=ttl_minutes,
+        min_interval_ms=min_interval_ms,
+        stop_on_contains=stop_on_contains,
+        stop_on_regex=stop_on_regex,
+        auto_stop_on_match=auto_stop_on_match,
+        session_name=session_name,
+    )
+
+
+@mcp.tool()
+def vm_sentinel(
+    action: str = "status",
+    ttl_minutes: int = 60,
+    min_interval_ms: int = 5000,
+    min_changed_blocks: int = 4,
+    region: list[int] | None = None,
+    extra_keywords: list[str] | None = None,
+    auto_pause_on_alert: bool = True,
+    resume: bool = False,
+) -> dict[str, Any]:
+    """Opt-in background disconnect/kick/security-popup sentinel over passive SSE metadata stream with hotspot backoff.
+
+    action:
+    - start: enable low-frequency (<= 1 per 5s default) local GPU OCR sentinel with Task-Manager anti-flap backoff & TTL
+    - status: inspect sentinel status, suppressed hotspot counts, and recorded alerts
+    - ack: acknowledge/clear recorded alerts (optionally resume=True if paused on alert)
+    - stop: disable sentinel
+    """
+    act = str(action or "status").strip().lower()
+    if act not in SUPPORTED_SENTINEL_ACTIONS:
+        raise ValueError(
+            f"Unsupported vm_sentinel action: {action!r}. Expected one of {sorted(SUPPORTED_SENTINEL_ACTIONS)}"
+        )
+    mon = _get_live_monitor()
+    if act == "status":
+        return mon.get_sentinel_status()
+    if act == "stop":
+        return mon.stop_sentinel()
+    if act == "ack":
+        return mon.ack_sentinel_alerts(resume=resume)
+    norm_region = _normalize_region(region)
+    return mon.start_sentinel(
+        ttl_minutes=ttl_minutes,
+        min_interval_ms=min_interval_ms,
+        min_changed_blocks=min_changed_blocks,
+        region=norm_region,
+        extra_keywords=extra_keywords,
+        auto_pause_on_alert=auto_pause_on_alert,
     )
 
 
