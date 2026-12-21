@@ -591,6 +591,7 @@ def vm_screenshot(
 def vm_wait_screen_change(
     timeout_ms: int = 10000,
     settle_ms: int = 250,
+    max_coalesce_ms: int = 0,
     region: list[int] | None = None,
     since_seq: int = 0,
     ocr: bool = True,
@@ -600,6 +601,7 @@ def vm_wait_screen_change(
     max_width: int = 0,
     grayscale: bool = False,
     ignore_clock: bool = True,
+    ignore_cursor_noise: bool = True,
 ) -> list[ImageContent | TextContent] | dict[str, Any]:
     """Wait via Worker background dirty-rect monitor for the next real visual change, then run incremental host GPU OCR on ONLY the changed area."""
     norm_region = _normalize_region(region)
@@ -608,17 +610,20 @@ def vm_wait_screen_change(
         since_seq=since_seq,
         timeout_ms=timeout_ms,
         settle_ms=settle_ms,
+        max_coalesce_ms=max_coalesce_ms,
         region=norm_region,
         include_image=bool(ocr or include_image),
         quality=quality,
         max_width=max_width,
         grayscale=grayscale,
         ignore_clock=ignore_clock,
+        ignore_cursor_noise=ignore_cursor_noise,
         base_timeout_sec=float(CONFIG.get("request_timeout_sec", 30)),
     )
     extra_meta: dict[str, Any] = {
         "changed": bool(res.get("changed", False)),
         "timed_out": bool(res.get("timed_out", False)),
+        "coalesce_capped": bool(res.get("coalesce_capped", False)),
         "frame_seq": res.get("frame_seq"),
         "since_seq": res.get("since_seq"),
         "dirty_rect": res.get("dirty_rect"),
@@ -739,6 +744,18 @@ def _run_host_wait_text(action: dict[str, Any], default_region: list[int] | None
     step_region = _normalize_region(action.get("region")) if action.get("region") is not None else default_region
     timeout_ms = max(500, min(int(action.get("timeout_ms", 30000)), 90000))
     interval_ms = max(250, min(int(action.get("interval_ms", 1500)), 10000))
+    raw_min_interval = action.get("min_interval_ms")
+    min_interval_ms = (
+        max(100, min(int(raw_min_interval), 10000))
+        if raw_min_interval is not None
+        else min(interval_ms, 500)
+    )
+    raw_max_coalesce = action.get("max_coalesce_ms")
+    max_coalesce_ms = (
+        max(150, min(int(raw_max_coalesce), timeout_ms))
+        if raw_max_coalesce is not None
+        else min(timeout_ms, max(min_interval_ms * 2, 1500))
+    )
     required = bool(action.get("required", True))
     explicit_event_driven = action.get("event_driven")
     use_event_driven = (
@@ -753,10 +770,19 @@ def _run_host_wait_text(action: dict[str, Any], default_region: list[int] | None
     last_shot: dict[str, Any] | None = None
     last_ocr_text = ""
     cursor_seq = 0
+    last_ocr_ts: float | None = None
 
     while True:
         shot: dict[str, Any]
         if polls > 0 and use_event_driven:
+            # Allow the first visual change immediately; throttle subsequent rapid-fire changes
+            if polls >= 2 and last_ocr_ts is not None:
+                cooldown_sec = (min_interval_ms / 1000.0) - (time.monotonic() - last_ocr_ts)
+                if cooldown_sec > 0:
+                    remaining_sec = deadline - time.monotonic()
+                    if remaining_sec > 0:
+                        time.sleep(min(cooldown_sec, remaining_sec))
+
             rem_ms = int(round((deadline - time.monotonic()) * 1000))
             if rem_ms <= 0:
                 shot = {"unchanged": True}
@@ -767,6 +793,7 @@ def _run_host_wait_text(action: dict[str, Any], default_region: list[int] | None
                         since_seq=cursor_seq,
                         timeout_ms=rem_ms,
                         settle_ms=150,
+                        max_coalesce_ms=min(rem_ms, max_coalesce_ms),
                         region=step_region,
                         include_image=True,
                         quality=88,
@@ -806,6 +833,7 @@ def _run_host_wait_text(action: dict[str, Any], default_region: list[int] | None
         if not shot.get("unchanged"):
             last_shot = shot
             ocr_data = recognize_screenshot_data(shot)
+            last_ocr_ts = time.monotonic()
             last_ocr_text = str(ocr_data.get("ocr_text", ""))
             matched, matched_text = match_wait_condition(
                 ocr_data,
@@ -1726,6 +1754,7 @@ def vm_run_gui_goal(
                 since_seq=since_seq,
                 timeout_ms=timeout_ms,
                 settle_ms=settle_ms,
+                max_coalesce_ms=min(timeout_ms, max(settle_ms * 4, 1500)),
                 region=region,
                 include_image=True,
                 quality=80,

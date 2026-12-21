@@ -238,6 +238,133 @@ def test_event_driven_wait_text_uses_frame_wait_when_worker_supports_it(monkeypa
     assert "/frame/wait" in paths_called
 
 
+def test_vm_wait_screen_change_forwards_worker_noise_filter_and_coalesce_cap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured_params: dict[str, Any] = {}
+
+    def fake_request(method: str, path: str, **kw: Any) -> dict[str, Any]:
+        assert method == "GET" and path == "/frame/wait"
+        captured_params.update(kw.get("params") or {})
+        return {
+            "ok": True,
+            "changed": True,
+            "coalesce_capped": True,
+            "worker_ignored_noise_events": 4,
+            "frame_seq": 30,
+            "screen_width": 1920,
+            "screen_height": 1080,
+            "dirty_rect": [120, 120, 500, 220],
+            "region": [110, 110, 520, 240],
+            "image_base64": "STREAM_CAP",
+            "mime_type": "image/jpeg",
+            "image_width": 520,
+            "image_height": 240,
+            "changed_blocks": 30,
+            "diff_ratio": 0.02,
+        }
+
+    monkeypatch.setattr(server, "_request", fake_request)
+    monkeypatch.setattr(
+        server,
+        "recognize_screenshot_data",
+        lambda shot: {"ocr_available": True, "ocr_text": "streaming log", "ocr_lines": []},
+    )
+
+    res = server.vm_wait_screen_change(
+        since_seq=20,
+        timeout_ms=8000,
+        settle_ms=200,
+        max_coalesce_ms=1200,
+        ignore_clock=True,
+        ignore_cursor_noise=False,
+        ocr=True,
+        include_image=False,
+    )
+    assert isinstance(res, dict)
+    assert captured_params["max_coalesce_ms"] == 1200
+    assert captured_params["ignore_clock"] == "true"
+    assert captured_params["ignore_cursor_noise"] == "false"
+    assert res["coalesce_capped"] is True
+    assert res["ignored_noise_events"] == 4
+    assert res["ocr_text"] == "streaming log"
+
+
+def test_event_driven_wait_text_throttles_rapid_changes_and_passes_coalesce_cap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    server._WORKER_CAPABILITIES.add("dirty_rect_wait")
+    wait_calls = 0
+    wait_params_seen: list[dict[str, Any]] = []
+    sleep_calls: list[float] = []
+
+    def fake_request(method: str, path: str, **kw: Any) -> dict[str, Any]:
+        nonlocal wait_calls
+        if path == "/screenshot":
+            return {
+                "image_base64": "INIT",
+                "mime_type": "image/jpeg",
+                "screen_width": 1920,
+                "screen_height": 1080,
+                "image_width": 1920,
+                "image_height": 1080,
+            }
+        if path == "/frame/state":
+            return {"running": True, "frame_seq": 10}
+        if path == "/frame/wait":
+            wait_calls += 1
+            wait_params_seen.append(dict(kw.get("params") or {}))
+            return {
+                "ok": True,
+                "changed": True,
+                "coalesce_capped": (wait_calls == 2),
+                "frame_seq": 10 + wait_calls,
+                "screen_width": 1920,
+                "screen_height": 1080,
+                "dirty_rect": [80, 120, 420, 120],
+                "region": [70, 110, 440, 140],
+                "image_base64": f"FRAME_{wait_calls}",
+                "mime_type": "image/jpeg",
+                "image_width": 440,
+                "image_height": 140,
+            }
+        raise AssertionError(f"Unexpected call: {method} {path}")
+
+    monkeypatch.setattr(server, "_request", fake_request)
+    monkeypatch.setattr(server.time, "sleep", lambda sec: sleep_calls.append(sec))
+    monkeypatch.setattr(
+        server,
+        "recognize_screenshot_data",
+        lambda shot: {
+            "ocr_available": True,
+            "ocr_text": "[DONE]" if shot.get("image_base64") == "FRAME_2" else "still scrolling...",
+            "ocr_lines": [],
+        },
+    )
+
+    res = server.vm_act_batch(
+        actions=[
+            {
+                "type": "wait_text",
+                "contains": "[DONE]",
+                "timeout_ms": 6000,
+                "min_interval_ms": 400,
+                "max_coalesce_ms": 1000,
+            }
+        ],
+        screenshot_after=False,
+    )
+    assert isinstance(res, dict)
+    assert res["ok"] is True
+    assert wait_calls == 2
+    assert wait_params_seen[0]["max_coalesce_ms"] == 1000
+    assert wait_params_seen[0]["ignore_clock"] == "true"
+    assert wait_params_seen[0]["ignore_cursor_noise"] == "true"
+    # First change is immediate (no sleep before FRAME_1); second change is throttled by min_interval_ms
+    assert len(sleep_calls) == 1
+    assert 0.25 <= sleep_calls[0] <= 0.45
+
+
 # ---------------------------------------------------------------------------
 # Module 2: Generic templates, sanitized replay cache, Fail-Safe & self-healing fallback
 # ---------------------------------------------------------------------------

@@ -1840,10 +1840,70 @@ public static class NativeOps
         }
     }
 
+    private static bool RectInside(int[] inner, int[] outer)
+    {
+        if (inner == null || outer == null || inner.Length != 4 || outer.Length != 4) return false;
+        return inner[0] >= outer[0] &&
+               inner[1] >= outer[1] &&
+               (inner[0] + inner[2]) <= (outer[0] + outer[2]) &&
+               (inner[1] + inner[3]) <= (outer[1] + outer[3]);
+    }
+
+    private static bool IsIgnorableDirtyRect(
+        int[] dirtyRect,
+        int screenW,
+        int screenH,
+        int[] watchRegion,
+        bool ignoreClock,
+        bool ignoreCursorNoise,
+        int minArea)
+    {
+        if (dirtyRect == null || dirtyRect.Length != 4) return false;
+        int dw = dirtyRect[2];
+        int dh = dirtyRect[3];
+        if (dw <= 0 || dh <= 0) return true;
+
+        if (ignoreClock && screenW >= 640 && screenH >= 480)
+        {
+            // Cover bottom-right taskbar clock strip including 32px block alignment margin
+            int[] clockStrip = new int[] { Math.Max(0, screenW - 192), Math.Max(0, screenH - 64), 192, 64 };
+            bool watchTargetsClock = (watchRegion != null && RectsIntersect(watchRegion, clockStrip));
+            if (!watchTargetsClock && RectInside(dirtyRect, clockStrip))
+            {
+                return true;
+            }
+        }
+
+        if (ignoreCursorNoise)
+        {
+            if (dw * dh < minArea) return true;
+            if (dw <= 12 && dh <= 28) return true;
+        }
+
+        return false;
+    }
+
     private static int[] GetMergedDirtyRectLocked(long sinceSeq, int[] watchRegion, out int totalChangedBlocks, out double maxDiffRatio)
+    {
+        int ignoredNoise;
+        long matchedSeq;
+        return GetMergedDirtyRectLocked(sinceSeq, watchRegion, false, false, out totalChangedBlocks, out maxDiffRatio, out ignoredNoise, out matchedSeq);
+    }
+
+    private static int[] GetMergedDirtyRectLocked(
+        long sinceSeq,
+        int[] watchRegion,
+        bool ignoreClock,
+        bool ignoreCursorNoise,
+        out int totalChangedBlocks,
+        out double maxDiffRatio,
+        out int skippedNoiseEvents,
+        out long lastMatchedSeq)
     {
         totalChangedBlocks = 0;
         maxDiffRatio = 0.0;
+        skippedNoiseEvents = 0;
+        lastMatchedSeq = sinceSeq;
         int[] merged = null;
         bool matchedAny = false;
 
@@ -1852,10 +1912,16 @@ public static class NativeOps
             if (ev.Seq <= sinceSeq) continue;
             int[] r = new int[] { ev.X, ev.Y, ev.W, ev.H };
             if (watchRegion != null && !RectsIntersect(r, watchRegion)) continue;
+            if (IsIgnorableDirtyRect(r, _lastFrameW, _lastFrameH, watchRegion, ignoreClock, ignoreCursorNoise, 128))
+            {
+                skippedNoiseEvents++;
+                continue;
+            }
             matchedAny = true;
             merged = UnionRect(merged, r);
             totalChangedBlocks += ev.ChangedBlocks;
             if (ev.DiffRatio > maxDiffRatio) maxDiffRatio = ev.DiffRatio;
+            if (ev.Seq > lastMatchedSeq) lastMatchedSeq = ev.Seq;
         }
 
         if (!matchedAny && _frameSeq > sinceSeq && _recentDirtyEvents.Count > 0 && sinceSeq < _recentDirtyEvents[0].Seq)
@@ -1863,6 +1929,7 @@ public static class NativeOps
             merged = watchRegion != null ? new int[] { watchRegion[0], watchRegion[1], watchRegion[2], watchRegion[3] } : new int[] { 0, 0, _lastFrameW, _lastFrameH };
             totalChangedBlocks = _lastTotalBlocks;
             maxDiffRatio = 1.0;
+            lastMatchedSeq = _frameSeq;
         }
         return merged;
     }
@@ -1877,6 +1944,22 @@ public static class NativeOps
         int maxWidth,
         bool grayscale)
     {
+        return WaitForFrameChange(sinceSeq, timeoutMs, settleMs, watchRegion, includeImage, quality, maxWidth, grayscale, 0, true, true);
+    }
+
+    public static Dictionary<string, object> WaitForFrameChange(
+        long sinceSeq,
+        int timeoutMs,
+        int settleMs,
+        int[] watchRegion,
+        bool includeImage,
+        int quality,
+        int maxWidth,
+        bool grayscale,
+        int maxCoalesceMs,
+        bool ignoreClock,
+        bool ignoreCursorNoise)
+    {
         if (!_frameMonitorRunning)
         {
             StartFrameMonitor(_frameActiveFps, _frameIdleFps, _frameIdleAfterMs);
@@ -1885,13 +1968,27 @@ public static class NativeOps
 
         int tMs = Math.Max(100, Math.Min(60000, timeoutMs));
         int sMs = Math.Max(0, Math.Min(5000, settleMs));
+        int effectiveMaxCoalesce = 0;
+        if (sMs > 0)
+        {
+            if (maxCoalesceMs > 0)
+            {
+                effectiveMaxCoalesce = Math.Max(sMs, Math.Min(tMs, maxCoalesceMs));
+            }
+            else
+            {
+                effectiveMaxCoalesce = Math.Min(tMs, Math.Max(sMs * 4, 1500));
+            }
+        }
         Stopwatch sw = Stopwatch.StartNew();
 
         long baseSeq = sinceSeq;
         bool changed = false;
+        bool coalesceCapped = false;
         int[] mergedDirty = null;
         int changedBlocks = 0;
         double diffRatio = 0.0;
+        int skippedNoiseCount = 0;
         long finalSeq = 0;
         byte[] snapBytes = null;
         int snapW = 0;
@@ -1906,19 +2003,28 @@ public static class NativeOps
             if (baseSeq == 0) baseSeq = _frameSeq;
 
             long observedSeq = baseSeq;
+            long firstChangeSeenMs = -1;
             long lastChangeSeenMs = -1;
 
             while (true)
             {
                 int cb;
                 double dr;
-                int[] dirty = GetMergedDirtyRectLocked(baseSeq, watchRegion, out cb, out dr);
+                int skippedNoise;
+                long matchedSeq;
+                int[] dirty = GetMergedDirtyRectLocked(baseSeq, watchRegion, ignoreClock, ignoreCursorNoise, out cb, out dr, out skippedNoise, out matchedSeq);
+                skippedNoiseCount = skippedNoise;
                 if (dirty != null)
                 {
-                    if (_frameSeq > observedSeq)
+                    long nowMs = sw.ElapsedMilliseconds;
+                    if (firstChangeSeenMs < 0)
                     {
-                        observedSeq = _frameSeq;
-                        lastChangeSeenMs = sw.ElapsedMilliseconds;
+                        firstChangeSeenMs = nowMs;
+                    }
+                    if (matchedSeq > observedSeq)
+                    {
+                        observedSeq = matchedSeq;
+                        lastChangeSeenMs = nowMs;
                     }
                     changed = true;
                     mergedDirty = dirty;
@@ -1929,18 +2035,26 @@ public static class NativeOps
                     {
                         break;
                     }
-                    long quietMs = sw.ElapsedMilliseconds - lastChangeSeenMs;
+                    long quietMs = nowMs - lastChangeSeenMs;
                     if (quietMs >= sMs)
                     {
                         break;
                     }
-                    long remTotal = tMs - sw.ElapsedMilliseconds;
+                    long coalesceElapsedMs = nowMs - firstChangeSeenMs;
+                    if (effectiveMaxCoalesce > 0 && coalesceElapsedMs >= effectiveMaxCoalesce)
+                    {
+                        coalesceCapped = true;
+                        break;
+                    }
+                    long remTotal = tMs - nowMs;
                     if (remTotal <= 0)
                     {
                         break;
                     }
-                    int waitStep = (int)Math.Min(remTotal, Math.Max(10, sMs - quietMs));
-                    Monitor.Wait(FrameMonitorLock, waitStep);
+                    long remQuiet = Math.Max(10, sMs - quietMs);
+                    long remCoalesce = effectiveMaxCoalesce > 0 ? Math.Max(10, effectiveMaxCoalesce - coalesceElapsedMs) : remTotal;
+                    int waitStep = (int)Math.Min(remTotal, Math.Min(remQuiet, remCoalesce));
+                    Monitor.Wait(FrameMonitorLock, Math.Max(10, waitStep));
                 }
                 else
                 {
@@ -1982,6 +2096,8 @@ public static class NativeOps
         res["ok"] = true;
         res["changed"] = changed;
         res["timed_out"] = !changed;
+        res["coalesce_capped"] = coalesceCapped;
+        res["worker_ignored_noise_events"] = skippedNoiseCount;
         res["frame_seq"] = finalSeq;
         res["since_seq"] = baseSeq;
         res["dirty_rect"] = mergedDirty;
@@ -4287,7 +4403,9 @@ public static class WorkerHttpHost
         "grayscale_diff",
         "concurrent_read",
         "frame_monitor",
-        "dirty_rect_wait"
+        "dirty_rect_wait",
+        "dirty_rect_noise_filter",
+        "frame_coalesce_cap"
     };
 
     private static JavaScriptSerializer CreateSerializer()
@@ -4475,12 +4593,15 @@ public static class WorkerHttpHost
                     long sinceSeq = ParseLong(req.QueryString["since_seq"], 0L);
                     int timeoutMs = ParseInt(req.QueryString["timeout_ms"], 10000);
                     int settleMs = ParseInt(req.QueryString["settle_ms"], 250);
+                    int maxCoalesceMs = ParseInt(req.QueryString["max_coalesce_ms"], 0);
                     int[] region = ParseRegion(req.QueryString["region"]);
                     bool includeImage = string.IsNullOrWhiteSpace(req.QueryString["include_image"]) ? true : ParseBool(req.QueryString["include_image"]);
                     int quality = ParseInt(req.QueryString["quality"], 88);
                     int maxWidth = ParseInt(req.QueryString["max_width"], 0);
                     bool grayscale = ParseBool(req.QueryString["grayscale"]);
-                    var waitRes = NativeOps.WaitForFrameChange(sinceSeq, timeoutMs, settleMs, region, includeImage, quality, maxWidth, grayscale);
+                    bool ignoreClock = string.IsNullOrWhiteSpace(req.QueryString["ignore_clock"]) ? true : ParseBool(req.QueryString["ignore_clock"]);
+                    bool ignoreCursorNoise = string.IsNullOrWhiteSpace(req.QueryString["ignore_cursor_noise"]) ? true : ParseBool(req.QueryString["ignore_cursor_noise"]);
+                    var waitRes = NativeOps.WaitForFrameChange(sinceSeq, timeoutMs, settleMs, region, includeImage, quality, maxWidth, grayscale, maxCoalesceMs, ignoreClock, ignoreCursorNoise);
                     SendJson(res, 200, waitRes);
                     return;
                 }
@@ -4794,7 +4915,9 @@ try {
                     "grayscale_diff",
                     "concurrent_read",
                     "frame_monitor",
-                    "dirty_rect_wait"
+                    "dirty_rect_wait",
+                    "dirty_rect_noise_filter",
+                    "frame_coalesce_cap"
                 )
                 $info["keepalive"] = [NativeOps]::GetKeepAliveStatus()
                 $info["frame_monitor"] = [NativeOps]::GetFrameState()

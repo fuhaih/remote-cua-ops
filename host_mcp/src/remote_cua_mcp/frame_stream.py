@@ -104,6 +104,7 @@ def wait_for_filtered_frame_change(
     since_seq: int = 0,
     timeout_ms: int = 10000,
     settle_ms: int = 250,
+    max_coalesce_ms: int = 0,
     region: list[int] | None = None,
     include_image: bool = True,
     quality: int = 88,
@@ -113,9 +114,10 @@ def wait_for_filtered_frame_change(
     ignore_cursor_noise: bool = True,
     base_timeout_sec: float = 30.0,
 ) -> dict[str, Any]:
-    """Wait for the next meaningful VM frame change via Worker /frame/wait with host noise filtering."""
+    """Wait for the next meaningful VM frame change via Worker /frame/wait with Worker-first & host fallback noise filtering."""
     clamped_timeout = max(100, min(int(timeout_ms), 60000))
     clamped_settle = max(0, min(int(settle_ms), 5000))
+    clamped_max_coalesce = max(0, min(int(max_coalesce_ms), clamped_timeout)) if max_coalesce_ms else 0
     started = time.monotonic()
     deadline = started + clamped_timeout / 1000.0
     cursor_seq = max(0, int(since_seq))
@@ -129,6 +131,7 @@ def wait_for_filtered_frame_change(
                 "changed": False,
                 "unchanged": True,
                 "timed_out": True,
+                "coalesce_capped": False,
                 "frame_seq": cursor_seq,
                 "since_seq": since_seq,
                 "dirty_rect": None,
@@ -143,7 +146,11 @@ def wait_for_filtered_frame_change(
             "include_image": "true" if include_image else "false",
             "quality": max(20, min(int(quality), 100)),
             "max_width": max(0, int(max_width)),
+            "ignore_clock": "true" if ignore_clock else "false",
+            "ignore_cursor_noise": "true" if ignore_cursor_noise else "false",
         }
+        if clamped_max_coalesce > 0:
+            params["max_coalesce_ms"] = max(clamped_settle, min(clamped_max_coalesce, remaining_ms))
         if region is not None:
             params["region"] = f"{region[0]},{region[1]},{region[2]},{region[3]}"
         if grayscale:
@@ -152,9 +159,10 @@ def wait_for_filtered_frame_change(
         req_timeout = max(base_timeout_sec, remaining_ms / 1000.0 + 10.0)
         res = request_fn("GET", "/frame/wait", params=params, timeout=req_timeout)
 
+        worker_ignored = int(res.get("worker_ignored_noise_events", 0) or 0)
         new_seq = int(res.get("frame_seq", cursor_seq) or cursor_seq)
         if not res.get("changed"):
-            res["ignored_noise_events"] = ignored_noise_events
+            res["ignored_noise_events"] = ignored_noise_events + worker_ignored
             res["elapsed_ms"] = int(round((time.monotonic() - started) * 1000))
             return res
 
@@ -169,11 +177,11 @@ def wait_for_filtered_frame_change(
             ignore_clock=ignore_clock,
             ignore_cursor_noise=ignore_cursor_noise,
         ):
-            ignored_noise_events += 1
+            ignored_noise_events += 1 + worker_ignored
             cursor_seq = max(cursor_seq + 1, new_seq)
             continue
 
-        res["ignored_noise_events"] = ignored_noise_events
+        res["ignored_noise_events"] = ignored_noise_events + worker_ignored
         res["elapsed_ms"] = int(round((time.monotonic() - started) * 1000))
         dispatch_frame_event(res)
         return res
